@@ -90,12 +90,22 @@ pub enum Effect {
 }
 
 /// One suggestion.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CompletionItem {
     pub label: String,
     pub detail: String,
     /// What replaces the word before the cursor.
     pub insert: String,
+    /// Changes elsewhere that go with it (an `import` line), applied together with the suggestion.
+    pub extra: Vec<ExtraEdit>,
+}
+
+/// A change somewhere else in the file, in lines and characters (not bytes, not UTF-16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraEdit {
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+    pub text: String,
 }
 
 /// What a language server said about the call being typed.
@@ -186,6 +196,10 @@ pub struct EditorState {
     pub rows: usize,
     pub mode: Mode,
     pub notice: Option<String>,
+    /// Colours from the language's grammar for the current text (see `ts.rs`).
+    pub hl: crate::ts::Highlight,
+    /// What the language server is busy with ("importing project 42%"), shown in the footer until it reports the end.
+    pub server_status: Option<String>,
     pub diagnostics: Vec<Diagnostic>,
     /// Text of the symbol under the cursor (from a language server), shown until the next key.
     pub hover: Option<Vec<String>>,
@@ -221,6 +235,8 @@ impl EditorState {
             rows: 30,
             mode: Mode::Edit,
             notice: None,
+            hl: crate::ts::Highlight::default(),
+            server_status: None,
             diagnostics: Vec::new(),
             hover: None,
             completion: None,
@@ -326,6 +342,18 @@ impl EditorState {
             let cur = self.buffer.cursor();
             if c.start <= cur {
                 self.buffer.replace_range(c.start, cur, &item.insert);
+                // Edits elsewhere (an added import) go in from the bottom up so the earlier positions stay valid;
+                // the cursor moves with the text.
+                let mut extra = item.extra.clone();
+                extra.sort_by_key(|e| std::cmp::Reverse(e.start));
+                for e in &extra {
+                    let at = |(line, col): (usize, usize)| {
+                        let (from, to) = self.buffer.line_range(line);
+                        (from + col).min(to)
+                    };
+                    let (from, to) = (at(e.start), at(e.end));
+                    self.buffer.replace_range(from, to, &e.text);
+                }
                 self.reveal();
             }
         }
@@ -361,6 +389,10 @@ impl EditorState {
 
     fn touch(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        // Colour the new text now (cheap when the text did not change: a cursor move only compares two numbers).
+        let buffer = &self.buffer;
+        self.hl
+            .refresh(self.lang, buffer.version(), || buffer.text());
     }
 
     /// Scroll so the primary cursor is on screen.
@@ -1339,7 +1371,32 @@ mod tests {
             label: label.into(),
             detail: String::new(),
             insert: insert.into(),
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn accepting_a_suggestion_also_adds_its_import_and_keeps_the_cursor_on_the_word() {
+        let mut s = state("package a;\n\nclass A {\n  Li\n}\n", "java");
+        s.goto(4, 5);
+        s.show_completions(vec![CompletionItem {
+            label: "List".into(),
+            insert: "List".into(),
+            extra: vec![ExtraEdit {
+                start: (1, 0),
+                end: (1, 0),
+                text: "import java.util.List;\n".into(),
+            }],
+            ..CompletionItem::default()
+        }]);
+        s.key(&chord("Enter"), None);
+        assert_eq!(
+            s.buffer.text(),
+            "package a;\nimport java.util.List;\n\nclass A {\n  List\n}\n"
+        );
+        let (line, _) = s.buffer.line_col(s.buffer.cursor());
+        assert_eq!(line, 4, "the cursor moved down with the inserted line");
+        assert_eq!(s.buffer.line(line), "  List");
     }
 
     #[test]
@@ -1639,6 +1696,7 @@ mod tests {
             label: "value".into(),
             detail: String::new(),
             insert: "value".into(),
+            ..Default::default()
         }]);
         typed(&mut s, "a");
         assert_eq!(s.take_auto(), None);
@@ -1664,6 +1722,7 @@ mod tests {
             label: "alpha".into(),
             detail: String::new(),
             insert: "alpha".into(),
+            ..Default::default()
         }]);
         assert!(s.completion.is_none());
         assert_eq!(s.notice.as_deref(), Some("keep me"));

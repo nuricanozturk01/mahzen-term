@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::container;
-use iced::{Element, Length};
+use iced::{Element, Length, Task};
 use mahzenterm_core::workspace::{Axis, PaneKind};
 use mahzenterm_editor_bridge::{self as editor_bridge, Location};
 use mahzenterm_explorer::{
@@ -129,6 +129,34 @@ impl Shell {
         true
     }
 
+    /// The explorer shows the file of the focused editor (like "Select Opened File" in an IDE). It moves only when
+    /// the focused editor or its file changes, and never while the user is working in the explorer.
+    pub(super) fn follow_editor_in_explorer(&mut self) {
+        if self.explorer.is_none() || self.explorer_focus {
+            return;
+        }
+        let key = self.focused_key();
+        let path = self
+            .editors
+            .get(&key)
+            .and_then(|p| p.state.buffer.path().map(Path::to_path_buf));
+        let Some(path) = path else {
+            return;
+        };
+        if self
+            .explorer_followed
+            .as_ref()
+            .is_some_and(|(k, p)| *k == key && *p == path)
+        {
+            return;
+        }
+        let cap = self.dock_capacity();
+        if let Some(ex) = self.explorer.as_mut() {
+            ex.select_path(&path, cap);
+        }
+        self.explorer_followed = Some((key, path));
+    }
+
     pub(super) fn focus_explorer(&mut self) {
         if self.explorer.is_none() {
             self.toggle_explorer();
@@ -205,6 +233,13 @@ impl Shell {
 
     /// Open `loc` in the preferred editor in a split pane. Reports a problem when no editor is found.
     pub(super) fn open_in_editor(&mut self, loc: &Location) {
+        if loc.path.is_dir() {
+            self.problem = Some(format!(
+                "{} is a folder: use Project: Open (Ctrl+Alt+O) to open it, or pick a file inside it",
+                loc.path.display()
+            ));
+            return;
+        }
         // Documents and media are not text: they go to the viewers whatever editor is configured.
         if loc.path.is_file() && super::editor_pane::better_viewed(&loc.path) {
             self.preview_inner(&loc.path);
@@ -243,14 +278,26 @@ impl Shell {
         });
     }
 
-    /// `editor.open_here`: the focused pane's directory in the editor.
-    pub(super) fn open_editor_here(&mut self) {
-        let dir = self
-            .focused_cwd()
-            .or_else(mahzenterm_platform::home_dir)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let loc = Location::file(dir.join("."));
-        self.open_in_editor(&loc);
+    /// `editor.open_here`: with the explorer focused the selection opens (a file in the editor, a folder as the
+    /// project); otherwise the file finder opens in the current folder. A folder is never handed to an editor.
+    pub(super) fn open_editor_here(&mut self) -> Task<Message> {
+        if self.explorer_focus {
+            if let Some(row) = self
+                .explorer
+                .as_ref()
+                .and_then(|e| e.selected_row())
+                .map(|r| (r.path.clone(), r.is_dir))
+            {
+                let (path, is_dir) = row;
+                if is_dir {
+                    self.open_project(&path);
+                } else {
+                    self.open_in_editor(&Location::file(path));
+                }
+                return Task::none();
+            }
+        }
+        self.open_finder(super::finder::Mode::Files)
     }
 
     /// Ctrl+click on a word: open it when it names an existing file (`path`, `path:line`, `path:line:col`).
@@ -399,7 +446,8 @@ impl Shell {
             Key::Named(Named::ArrowLeft) => ex.left(cap),
             Key::Named(Named::ArrowRight) => ex.right(cap),
             Key::Named(Named::Backspace) => ex.up(),
-            Key::Named(Named::Escape) => self.explorer_focus = false,
+            // Esc or Tab: back to the pane that was in use (the explorer keeps showing its file).
+            Key::Named(Named::Escape | Named::Tab) => self.explorer_focus = false,
             Key::Named(Named::F5) => {
                 ex.refresh();
                 self.git_root = None;
@@ -442,6 +490,20 @@ impl Shell {
                         shell: None,
                         args: Vec::new(),
                     });
+                }
+                // y: copy the full path, Y: the path relative to the explorer's root.
+                Some(c @ ("y" | "Y")) => {
+                    if let Some(r) = sel.as_ref() {
+                        let shown = if c == "y" {
+                            r.path.clone()
+                        } else {
+                            r.path
+                                .strip_prefix(ex.root())
+                                .map_or_else(|_| r.path.clone(), Path::to_path_buf)
+                        };
+                        self.clip_out = Some(shown.to_string_lossy().into_owned());
+                        self.problem = None;
+                    }
                 }
                 Some("e") => {
                     if let Some(r) = sel.filter(|r| !r.is_dir) {

@@ -15,11 +15,15 @@ impl Shell {
     /// `pane.detach`: the focused terminal pane moves to a new window.
     pub(super) fn detach_focused(&mut self) -> Task<Message> {
         let key = self.focused_key();
-        if !matches!(
-            self.runtimes.get(&key).map(|r| &r.term),
-            Some(Term::Running { .. })
-        ) {
-            self.problem = Some("only a running terminal pane can move to its own window".into());
+        let is_editor = self.editor_key_of(key);
+        if !is_editor
+            && !matches!(
+                self.runtimes.get(&key).map(|r| &r.term),
+                Some(Term::Running { .. })
+            )
+        {
+            self.problem =
+                Some("only a running terminal or an open editor can move to its own window".into());
             return Task::none();
         }
         let Some(tab) = self.window.tabs.iter_mut().find(|t| t.id == key.0) else {
@@ -38,6 +42,7 @@ impl Shell {
         let (id, open) = window::open(window::Settings {
             size: Size::new(900.0, 560.0),
             min_size: Some(Size::new(240.0, 120.0)),
+            icon: crate::app_icon(),
             ..window::Settings::default()
         });
         self.detached.insert(id, key);
@@ -53,6 +58,22 @@ impl Shell {
         let Some(old) = self.detached.remove(&id) else {
             return;
         };
+        // An editor comes back as a tab of its file with its text, undo history and unsaved changes.
+        if let Some(editor) = self.editors.remove(&old) {
+            let Some(path) = editor.state.buffer.path().map(std::path::Path::to_path_buf) else {
+                return; // an unsaved scratch buffer has no file to come back to
+            };
+            let tab = self.window.new_tab(super::editor_pane::kind_for(&path));
+            let new = (tab, self.window.active_tab().focus);
+            self.editors.insert(new, editor);
+            if let Some(doc) = self.lsp_docs.remove(&old) {
+                self.lsp_docs.insert(new, doc);
+            }
+            self.state_dirty = true;
+            self.sync();
+            self.invalidate_active();
+            return;
+        }
         let Some(mut rt) = self.runtimes.remove(&old) else {
             return;
         };
@@ -117,6 +138,12 @@ impl Shell {
         {
             return clipboard::read().map(move |t| Message::PasteTo(key, t));
         }
+        if self.editor_key_of(key) {
+            let _ = modifiers;
+            return self
+                .editor_key_for(key, k, *modifiers, text.as_deref())
+                .unwrap_or_else(Task::none);
+        }
         if let Some((tk, tm)) = super::to_term_key(k, text.as_deref(), *modifiers) {
             if let Some(session) = self
                 .runtimes
@@ -147,6 +174,17 @@ impl Shell {
         let Some(key) = self.detached.get(&id).copied() else {
             return Space::new().into();
         };
+        if let Some(path) = self
+            .editors
+            .get(&key)
+            .and_then(|p| p.state.buffer.path().map(std::path::Path::to_path_buf))
+        {
+            let outer = iced::Rectangle::new(iced::Point::ORIGIN, Size::ZERO);
+            return container(self.editor_pane_view(key, outer, &path))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
         let Some(rt) = self.runtimes.get(&key) else {
             return Space::new().into();
         };

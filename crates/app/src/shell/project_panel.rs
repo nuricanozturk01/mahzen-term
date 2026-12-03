@@ -25,6 +25,15 @@ impl Shell {
         self.palette = None;
         self.git_root = None;
         self.index_root = None;
+        // A workspace still called by its number takes the project's name.
+        let at = self.workspaces.current();
+        if self
+            .workspaces
+            .name(at)
+            .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+        {
+            let _ = self.workspaces.rename(at, &project.name);
+        }
         self.project = Some(project);
         self.problem = None;
         self.state_dirty = true;

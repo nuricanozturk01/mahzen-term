@@ -34,6 +34,10 @@ pub enum Mode {
     Symbols,
     /// What the project can run; Enter starts it in a pane below.
     Run,
+    /// The workspaces and their tabs; Enter goes there, Ctrl+Enter sends the active tab there.
+    Workspaces,
+    /// Language servers: which are installed, Enter offers to install one.
+    Languages,
 }
 
 /// One result row.
@@ -70,7 +74,7 @@ pub struct Finder {
 }
 
 impl Finder {
-    fn new(mode: Mode, root: PathBuf) -> Self {
+    pub(super) fn new(mode: Mode, root: PathBuf) -> Self {
         Self {
             mode,
             query: String::new(),
@@ -175,7 +179,13 @@ impl Shell {
         f.index = Some(index);
         f.busy = false;
         match f.mode {
-            Mode::Files | Mode::Projects | Mode::Run | Mode::References | Mode::Symbols => {
+            Mode::Files
+            | Mode::Projects
+            | Mode::Run
+            | Mode::References
+            | Mode::Symbols
+            | Mode::Workspaces
+            | Mode::Languages => {
                 f.rank_files();
                 Task::none()
             }
@@ -437,7 +447,13 @@ impl Shell {
             return Task::none();
         }
         match f.mode {
-            Mode::Files | Mode::Projects | Mode::Run | Mode::References | Mode::Symbols => {
+            Mode::Files
+            | Mode::Projects
+            | Mode::Run
+            | Mode::References
+            | Mode::Symbols
+            | Mode::Workspaces
+            | Mode::Languages => {
                 f.rank_files();
                 Task::none()
             }
@@ -473,6 +489,25 @@ impl Shell {
                 }
                 return Task::none();
             }
+            Mode::Workspaces => {
+                // Rows start with the workspace number.
+                let n = item
+                    .path
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .unwrap_or(0);
+                return if side {
+                    self.workspace_move_tab(n.saturating_sub(1), true)
+                } else {
+                    self.workspace_goto(n.saturating_sub(1))
+                };
+            }
+            Mode::Languages => {
+                let lang = item.path.split_whitespace().next().unwrap_or("").to_owned();
+                self.install_language(&lang);
+                return Task::none();
+            }
             Mode::References | Mode::Files | Mode::Text => {}
         }
         let path = f.root.join(&item.path);
@@ -493,6 +528,8 @@ impl Shell {
             Mode::Run => "RUN",
             Mode::References => "USES",
             Mode::Symbols => "SYMBOLS",
+            Mode::Workspaces => "WORKSPACES",
+            Mode::Languages => "LANGUAGES",
         };
         let placeholder = match f.mode {
             Mode::Files => "File name...",
@@ -501,6 +538,8 @@ impl Shell {
             Mode::Run => "What to run...",
             Mode::References => "Narrow the list...",
             Mode::Symbols => "Symbol name...",
+            Mode::Workspaces => "Workspace or tab name... (Ctrl+Enter: send this tab there)",
+            Mode::Languages => "Language... (Enter: install its server)",
         };
         let query = if f.query.is_empty() {
             row![
@@ -618,7 +657,7 @@ impl Shell {
                     .width(Length::Fill)
                     .align_x(iced::Alignment::Center)
                     .padding(Padding {
-                        top: 64.0,
+                        top: 64.0 + self.motion.overlay_dy(std::time::Instant::now()),
                         ..Padding::ZERO
                     })
             ]

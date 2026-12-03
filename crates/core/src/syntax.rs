@@ -23,6 +23,11 @@ pub enum Token {
 
 /// Language name for a file extension, if the highlighter knows it.
 pub fn language_for_extension(ext: &str) -> Option<&'static str> {
+    builtin_language_for_extension(ext).or_else(|| crate::languages::extension_language(ext))
+}
+
+/// The built-in language of an extension (language packs are not consulted).
+pub fn builtin_language_for_extension(ext: &str) -> Option<&'static str> {
     Some(match ext {
         "rs" => "rust",
         "py" | "pyi" | "pyw" => "python",
@@ -1188,6 +1193,9 @@ fn keywords(lang: &str) -> &'static [&'static str] {
 
 /// The line comment marker of a language (`//`, `#` ...), if it has one.
 pub fn line_comment(lang: &str) -> Option<&'static str> {
+    if let Some(c) = crate::languages::pack(lang).and_then(|p| p.line_comment) {
+        return Some(c);
+    }
     match lang {
         "rust" | "javascript" | "typescript" | "go" | "c" | "cpp" | "objc" | "java" | "kotlin"
         | "scala" | "groovy" | "csharp" | "swift" | "dart" | "php" | "zig" | "scss" | "proto"

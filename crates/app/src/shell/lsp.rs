@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use iced::futures::channel::mpsc;
 use iced::Task;
+use mahzenterm_core::workspace::PaneKind;
 use mahzenterm_editor::{Auto, CompletionItem, Diagnostic, Mode, Severity, SignatureHint};
 use mahzenterm_lsp as lsp;
 
@@ -17,6 +18,9 @@ use super::finder::project_root;
 use super::{Message, PaneKey, Shell};
 
 /// Pause after the last edit before the new text is sent.
+/// How often idle servers are looked for.
+const IDLE_CHECK_EVERY: Duration = Duration::from_secs(60);
+
 const FLUSH_AFTER: Duration = Duration::from_millis(350);
 
 pub(super) type EventRx = Arc<Mutex<Option<mpsc::UnboundedReceiver<lsp::Event>>>>;
@@ -64,6 +68,8 @@ pub(super) struct Doc {
     /// Hash of the text the server last saw.
     pub sent: u64,
     pub flush_pending: bool,
+    /// The text the server last saw, kept (while small) so the next change can be sent as one range.
+    pub text: String,
 }
 
 /// Whether a request made at counter `seq` still matches the editor. Suggestions belong to one exact position, so any
@@ -72,6 +78,15 @@ fn auto_is_current(state: &mahzenterm_editor::EditorState, auto: Auto, seq: u64)
     match auto {
         Auto::Complete => state.key_seq == seq,
         Auto::Signature => state.signature_trigger == seq,
+    }
+}
+
+/// Keep a copy of the text sent to the server only while it is small.
+fn keep_text(text: &str) -> String {
+    if text.len() <= 2 * 1024 * 1024 {
+        text.to_owned()
+    } else {
+        String::new()
     }
 }
 
@@ -100,7 +115,7 @@ impl Shell {
         let Some(path) = p.state.buffer.path().map(Path::to_path_buf) else {
             return;
         };
-        let path_var = std::env::var_os("PATH");
+        let path_var = Some(mahzenterm_platform::path_with_installed_tools());
         let Some(server) = self.lsp_settings.server_for(lang, path_var.as_deref()) else {
             // A language with a usual server that is not installed: say which, once per language.
             if self.lsp_settings.auto && !self.lsp_hinted.contains(lang) {
@@ -110,7 +125,7 @@ impl Shell {
                     self.lsp_hinted.insert(lang.to_owned());
                     if let Some(p) = self.editors.get_mut(&key) {
                         p.state.notice = Some(format!(
-                            "no {lang} language server installed: {}",
+                            "no {lang} language server installed: {} (palette: Language Servers: Install for This File)",
                             k.install
                         ));
                     }
@@ -124,9 +139,18 @@ impl Shell {
                 Some(p) if path.starts_with(&p.root) => p.root.clone(),
                 _ => project_root(path.parent().unwrap_or(Path::new("."))),
             };
-            match lsp::Client::start(lang, &server, &root, self.lsp_tx.clone()) {
+            let cache = mahzenterm_platform::cache_dir().unwrap_or_else(std::env::temp_dir);
+            let mut server = server.expanded(&root, &cache);
+            // A server installed through MahzenTerm is not on the user's PATH: start it by its full path.
+            if let Some(full) = lsp::defaults::on_path(&server.command, path_var.as_deref()) {
+                server.command = full.to_string_lossy().into_owned();
+            }
+            let log = cache.join("lsp").join(format!("{lang}.log"));
+            match lsp::Client::start_logged(lang, &server, &root, self.lsp_tx.clone(), Some(&log)) {
                 Ok(c) => {
                     self.lsp_clients.insert(lang.to_owned(), c);
+                    self.lsp_logs.insert(lang.to_owned(), log);
+                    self.set_server_status(lang, Some(format!("{lang}: starting")));
                 }
                 Err(e) => {
                     if let Some(p) = self.editors.get_mut(&key) {
@@ -147,16 +171,28 @@ impl Shell {
                 version: 1,
                 sent: hash_text(&text),
                 flush_pending: false,
+                text: keep_text(&text),
             },
         );
     }
 
     /// After a message: schedule a send for every synced editor whose text may have changed.
     pub(super) fn lsp_sync(&mut self) -> Task<Message> {
-        if self.lsp_docs.is_empty() {
-            return Task::none();
-        }
         let mut tasks = Vec::new();
+        self.lsp_follow_focus();
+        if !self.lsp_clients.is_empty()
+            && !self.lsp_idle_armed
+            && self.lsp_settings.idle_minutes > 0
+        {
+            self.lsp_idle_armed = true;
+            tasks.push(Task::perform(
+                crate::offload::sleep(IDLE_CHECK_EVERY),
+                |()| Message::LspIdleCheck,
+            ));
+        }
+        if self.lsp_docs.is_empty() {
+            return Task::batch(tasks);
+        }
         let keys: Vec<PaneKey> = self.lsp_docs.keys().copied().collect();
         for key in keys {
             let Some(p) = self.editors.get(&key) else {
@@ -194,8 +230,13 @@ impl Shell {
             if let (Some(path), Some(client)) =
                 (p.state.buffer.path(), self.lsp_clients.get(p.state.lang))
             {
-                client.did_change(path, doc.version, &text);
+                if doc.text.is_empty() && !text.is_empty() {
+                    client.did_change(path, doc.version, &text); // the old text was too big to keep
+                } else {
+                    client.did_change_from(path, doc.version, &doc.text, &text);
+                }
             }
+            doc.text = keep_text(&text);
         }
         Task::none()
     }
@@ -212,7 +253,7 @@ impl Shell {
         ) else {
             if !ask.automatic() {
                 p.state.notice = Some(format!(
-                    "no language server for {lang}: set [modules.lsp.servers.{lang}] command"
+                    "no language server for {lang} yet: palette (Ctrl+Shift+P) > Language Servers: Install for This File"
                 ));
             }
             return;
@@ -292,7 +333,7 @@ impl Shell {
             p.state.buffer.path().map(Path::to_path_buf),
         ) else {
             p.state.notice = Some(format!(
-                "no language server for {lang}: set [modules.lsp.servers.{lang}] command"
+                "no language server for {lang} yet: palette (Ctrl+Shift+P) > Language Servers: Install for This File"
             ));
             return;
         };
@@ -649,6 +690,20 @@ impl Shell {
                             label: c.label,
                             detail: c.detail,
                             insert: c.insert,
+                            extra: c
+                                .extra
+                                .iter()
+                                .map(|e| {
+                                    let col = |(line, u16col): (usize, usize)| {
+                                        (line, lsp::char_col(&p.state.buffer.line(line), u16col))
+                                    };
+                                    mahzenterm_editor::ExtraEdit {
+                                        start: col(e.start),
+                                        end: col(e.end),
+                                        text: e.new_text.clone(),
+                                    }
+                                })
+                                .collect(),
                         })
                         .collect();
                     if ask.automatic() {
@@ -698,16 +753,297 @@ impl Shell {
                 lang,
                 request,
                 result,
-            } => self.on_lsp_response(lang, request, &result),
+            } => {
+                // Request 1 is `initialize`: the server is up. Work it reports afterwards replaces this line.
+                if request == 1 && !self.lsp_progress.keys().any(|(l, _)| *l == lang) {
+                    self.set_server_status(&lang, None);
+                }
+                self.on_lsp_response(lang, request, &result);
+            }
+            lsp::Event::Progress { lang, token, step } => self.on_lsp_progress(&lang, token, step),
             lsp::Event::Exited { lang } => {
                 self.lsp_clients.remove(&lang);
+                self.lsp_progress.retain(|(l, _), _| *l != lang);
+                self.set_server_status(&lang, None);
+                let log_hint = self
+                    .lsp_logs
+                    .get(&lang)
+                    .map(|p| format!(" (details: {})", p.display()))
+                    .unwrap_or_default();
                 self.lsp_docs
                     .retain(|k, _| self.editors.get(k).is_none_or(|p| p.state.lang != lang));
                 for p in self.editors.values_mut().filter(|p| p.state.lang == lang) {
-                    p.state.notice = Some(format!("the {lang} language server stopped"));
+                    p.state.notice = Some(format!("the {lang} language server stopped{log_hint}"));
                     p.state.diagnostics.clear();
                 }
             }
+        }
+    }
+
+    /// Show (or clear) what the `lang` server is doing in the footer of every editor of that language.
+    fn set_server_status(&mut self, lang: &str, status: Option<String>) {
+        for p in self.editors.values_mut().filter(|p| p.state.lang == lang) {
+            p.state.server_status.clone_from(&status);
+        }
+    }
+
+    fn on_lsp_progress(&mut self, lang: &str, token: String, step: lsp::ProgressStep) {
+        use lsp::ProgressStep::{Begin, End, Report};
+        let key = (lang.to_owned(), token);
+        let pct = |p: Option<u32>| p.map(|p| format!(" {p}%")).unwrap_or_default();
+        let status = match step {
+            Begin {
+                title,
+                message,
+                percentage,
+            } => {
+                let line = format!(
+                    "{lang}: {title}{}{}",
+                    message.map(|m| format!(" {m}")).unwrap_or_default(),
+                    pct(percentage)
+                );
+                self.lsp_progress.insert(key, title);
+                Some(line)
+            }
+            Report {
+                message,
+                percentage,
+            } => {
+                let Some(title) = self.lsp_progress.get(&key).cloned() else {
+                    return;
+                };
+                Some(format!(
+                    "{lang}: {title}{}{}",
+                    message.map(|m| format!(" {m}")).unwrap_or_default(),
+                    pct(percentage)
+                ))
+            }
+            End { .. } => {
+                self.lsp_progress.remove(&key);
+                // Another task may still run: show it; otherwise the server is ready.
+                self.lsp_progress
+                    .iter()
+                    .find(|((l, _), _)| l == lang)
+                    .map(|(_, t)| format!("{lang}: {t}"))
+            }
+        };
+        self.set_server_status(lang, status);
+    }
+
+    /// What each language open in an editor has: a running server, a usual one that is missing (with how to get it), or none.
+    pub(super) fn lsp_status_text(&self) -> String {
+        let mut langs: Vec<&str> = self.editors.values().map(|p| p.state.lang).collect();
+        langs.sort_unstable();
+        langs.dedup();
+        let path_var = Some(mahzenterm_platform::path_with_installed_tools());
+        let parts: Vec<String> = langs
+            .into_iter()
+            .filter(|l| !l.is_empty())
+            .map(|lang| {
+                if self.lsp_clients.contains_key(lang) {
+                    let busy = self
+                        .lsp_progress
+                        .iter()
+                        .find(|((l, _), _)| l == lang)
+                        .map(|(_, t)| format!(", {t}"))
+                        .unwrap_or_default();
+                    let log = self
+                        .lsp_logs
+                        .get(lang)
+                        .map(|p| format!(", log {}", p.display()))
+                        .unwrap_or_default();
+                    format!("{lang}: running{busy}{log}")
+                } else if self.lsp_settings.disabled.iter().any(|d| d == lang) {
+                    format!("{lang}: switched off in [modules.lsp] disabled")
+                } else if self.lsp_settings.server_for(lang, path_var.as_deref()).is_some() {
+                    format!("{lang}: server found but not running (try Language Servers: Restart)")
+                } else if let Some(k) = lsp::defaults::known(lang) {
+                    format!("{lang}: no server installed. {}", k.install)
+                } else {
+                    format!("{lang}: no language server known (name one in [modules.lsp.servers.{lang}])")
+                }
+            })
+            .collect();
+        if parts.is_empty() {
+            "open a file in the editor first".into()
+        } else {
+            parts.join("  |  ")
+        }
+    }
+
+    /// `lsp.browse`: every language with a known server, whether it is installed, and how to get it.
+    pub(super) fn open_language_picker(&mut self) {
+        let path_var = Some(mahzenterm_platform::path_with_installed_tools());
+        let mut langs: Vec<&str> = lsp::defaults::KNOWN.to_vec();
+        for id in mahzenterm_core::languages::pack_ids() {
+            if !langs.contains(&id) {
+                langs.push(id);
+            }
+        }
+        langs.sort_unstable();
+        let rows: Vec<String> = langs
+            .into_iter()
+            .map(|lang| {
+                let server = lsp::defaults::known(lang)
+                    .and_then(|k| k.candidates.first().map(|c| c.0))
+                    .unwrap_or("-");
+                let state = if lsp::defaults::detect(lang, path_var.as_deref()).is_some() {
+                    "installed".to_owned()
+                } else if let Some(line) = lsp::defaults::install_plan(lang, path_var.as_deref()) {
+                    format!("not installed  \u{b7}  Enter runs: {line}")
+                } else if lang == "java" && path_var.as_deref().is_some_and(can_download_jdtls) {
+                    "not installed  \u{b7}  Enter downloads it from download.eclipse.org (checked, about 50 MB)".to_owned()
+                } else {
+                    "not installed  \u{b7}  no package manager found for it".to_owned()
+                };
+                format!("{lang}  \u{b7}  {server}  \u{b7}  {state}")
+            })
+            .collect();
+        self.palette = None;
+        let mut f = super::finder::Finder::new(super::finder::Mode::Languages, PathBuf::new());
+        f.index = Some(rows);
+        f.busy = false;
+        f.rank_files();
+        self.finder = Some(f);
+    }
+
+    /// Enter in the language list: the install tab for `lang` (it shows the command and asks first).
+    pub(super) fn install_language(&mut self, lang: &str) {
+        let path_var = Some(mahzenterm_platform::path_with_installed_tools());
+        if lsp::defaults::detect(lang, path_var.as_deref()).is_some() {
+            self.problem = Some(format!("the {lang} language server is already installed"));
+            return;
+        }
+        let plan = lsp::defaults::install_plan(lang, path_var.as_deref());
+        let (shell, args) = match plan {
+            Some(line) => confirm_install_script(line),
+            // Java has no package on most Linux systems: download it from the project (checked, after asking).
+            None if lang == "java" => match (jdtls_dir(), path_var.as_deref()) {
+                (Some(dir), Some(path)) if can_download_jdtls(path) => jdtls_download_script(&dir),
+                _ => {
+                    self.problem = Some(
+                        "to install the Java server you need curl, tar and python3 (or Homebrew: brew install jdtls)".into(),
+                    );
+                    return;
+                }
+            },
+            None => {
+                self.problem = Some(format!(
+                    "no package manager found to install the {lang} server: {}",
+                    lsp::defaults::known(lang).map_or("see its documentation", |k| k.install)
+                ));
+                return;
+            }
+        };
+        let cwd = self.focused_cwd();
+        self.window.new_tab(PaneKind::Terminal {
+            cwd,
+            shell: Some(shell),
+            args,
+        });
+        self.sync();
+        self.invalidate_active();
+    }
+
+    /// `lsp.install`: a terminal tab that shows the install command, asks, and only then runs it.
+    pub(super) fn lsp_install(&mut self) {
+        let key = self.focused_key();
+        let Some(lang) = self.editors.get(&key).map(|p| p.state.lang) else {
+            self.problem = Some("open a file in the editor first".into());
+            return;
+        };
+        if lang.is_empty() || lsp::defaults::known(lang).is_none() {
+            self.problem = Some(format!(
+                "no language server is known for {}: name one in [modules.lsp.servers.<language>] or add a language pack",
+                if lang.is_empty() { "this file" } else { lang }
+            ));
+            return;
+        }
+        self.install_language(lang);
+    }
+
+    /// `lsp.status`: say it in the focused editor's message line.
+    pub(super) fn lsp_status(&mut self) {
+        let text = self.lsp_status_text();
+        let key = self.focused_key();
+        if let Some(p) = self.editors.get_mut(&key) {
+            p.state.notice = Some(text);
+        } else {
+            self.problem = Some(text);
+        }
+    }
+
+    /// The focused editor's server counts as used; a server stopped for being idle starts again when its file is focused.
+    fn lsp_follow_focus(&mut self) {
+        let key = self.focused_key();
+        let Some(lang) = self.editors.get(&key).map(|p| p.state.lang) else {
+            return;
+        };
+        if self.lsp_clients.contains_key(lang) {
+            self.lsp_used
+                .insert(lang.to_owned(), std::time::Instant::now());
+        } else if !lang.is_empty()
+            && !self.lsp_stopped.contains(lang)
+            && self
+                .lsp_probed
+                .get(lang)
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+        {
+            // A server installed meanwhile (the install tab, a package manager) starts without a restart.
+            self.lsp_probed
+                .insert(lang.to_owned(), std::time::Instant::now());
+            let path = mahzenterm_platform::path_with_installed_tools();
+            if self.lsp_settings.server_for(lang, Some(&path)).is_some() {
+                let keys: Vec<PaneKey> = self
+                    .editors
+                    .iter()
+                    .filter(|(_, p)| p.state.lang == lang)
+                    .map(|(k, _)| *k)
+                    .collect();
+                for k in keys {
+                    self.lsp_attach(k);
+                }
+            }
+        } else if self.lsp_stopped.remove(lang) {
+            let keys: Vec<PaneKey> = self
+                .editors
+                .iter()
+                .filter(|(_, p)| p.state.lang == lang)
+                .map(|(k, _)| *k)
+                .collect();
+            for k in keys {
+                self.lsp_attach(k);
+            }
+        }
+    }
+
+    /// Stop servers unused for `idle_minutes`. Their open files stay open; the server returns on focus.
+    pub(super) fn lsp_idle_check(&mut self, now: std::time::Instant) {
+        self.lsp_idle_armed = false;
+        let limit = Duration::from_secs(u64::from(self.lsp_settings.idle_minutes) * 60);
+        if limit.is_zero() {
+            return;
+        }
+        let idle: Vec<String> = self
+            .lsp_clients
+            .keys()
+            .filter(|l| {
+                self.lsp_used
+                    .get(*l)
+                    .is_none_or(|t| now.saturating_duration_since(*t) >= limit)
+            })
+            .cloned()
+            .collect();
+        for lang in idle {
+            self.lsp_clients.remove(&lang);
+            self.lsp_progress.retain(|(l, _), _| *l != lang);
+            self.lsp_docs
+                .retain(|k, _| self.editors.get(k).is_none_or(|p| p.state.lang != lang));
+            self.set_server_status(&lang, None);
+            for p in self.editors.values_mut().filter(|p| p.state.lang == lang) {
+                p.state.diagnostics.clear();
+            }
+            self.lsp_stopped.insert(lang);
         }
     }
 
@@ -720,6 +1056,77 @@ impl Shell {
         for k in keys {
             self.lsp_attach(k);
         }
+    }
+}
+
+/// Where MahzenTerm keeps the language servers it downloaded for the user.
+pub(super) fn jdtls_dir() -> Option<PathBuf> {
+    mahzenterm_platform::data_dir().map(|d| d.join("tools").join("jdtls"))
+}
+
+/// Whether the tools the jdtls download needs are on `path_var`.
+fn can_download_jdtls(path_var: &std::ffi::OsStr) -> bool {
+    !cfg!(windows)
+        && ["curl", "tar", "python3"]
+            .iter()
+            .all(|t| lsp::defaults::on_path(t, Some(path_var)).is_some())
+}
+
+/// Quote `s` for a POSIX shell.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// A shell script that downloads the Eclipse JDT language server, checks its SHA-256 against the checksum the project
+/// publishes next to it, and unpacks it into `dest`, after showing what it will fetch and asking.
+pub(super) fn jdtls_download_script(dest: &Path) -> (String, Vec<String>) {
+    let dest = sh_quote(&dest.to_string_lossy());
+    let script = format!(
+        r#"set -e
+BASE=https://download.eclipse.org/jdtls/snapshots
+NAME=$(curl -fsSL "$BASE/latest.txt")
+DEST={dest}
+printf 'About to download the Eclipse JDT language server (about 50 MB):\n  %s/%s\ninto:\n  %s\n\nDownload and install it? [y/N] ' "$BASE" "$NAME" "$DEST"
+read a
+case "$a" in y|Y) ;; *) echo Cancelled; printf 'Press Enter to close. '; read _; exit 0 ;; esac
+mkdir -p "$DEST"
+curl -fL "$BASE/$NAME" -o "$DEST/jdtls.tar.gz"
+WANT=$(curl -fsSL "$BASE/$NAME.sha256")
+if command -v sha256sum >/dev/null 2>&1; then GOT=$(sha256sum "$DEST/jdtls.tar.gz" | cut -d' ' -f1); else GOT=$(shasum -a 256 "$DEST/jdtls.tar.gz" | cut -d' ' -f1); fi
+if [ "$WANT" != "$GOT" ]; then rm -f "$DEST/jdtls.tar.gz"; echo "Checksum does not match: the download was removed."; printf 'Press Enter to close. '; read _; exit 1; fi
+tar -xzf "$DEST/jdtls.tar.gz" -C "$DEST"
+rm -f "$DEST/jdtls.tar.gz"
+printf '\nInstalled. Open a .java file: the server starts by itself (it needs a JDK 17 or newer on the PATH). Press Enter to close. '
+read _
+"#
+    );
+    ("sh".into(), vec!["-c".into(), script])
+}
+
+/// A shell script that shows `line`, asks, and runs it only on `y`. `line` comes from the built-in table (plain
+/// words, no quoting), so it is safe to splice in.
+pub(super) fn confirm_install_script(line: &str) -> (String, Vec<String>) {
+    if std::env::consts::OS == "windows" {
+        (
+            "cmd".into(),
+            vec![
+                "/v:on".into(),
+                "/c".into(),
+                format!(
+                    "echo About to run: {line} & set /p a=Run it? [y/N]: & if /i \"!a!\"==\"y\" ({line}) else (echo Cancelled) & echo. & echo Then run Language Servers: Restart from the palette. & pause"
+                ),
+            ],
+        )
+    } else {
+        (
+            "sh".into(),
+            vec![
+                "-c".into(),
+                format!(
+                    "printf 'About to run:\\n  %s\\n\\nRun it? [y/N] ' '{line}'; read a; case \"$a\" in y|Y) {line}; code=$?; printf '\\n[finished with exit code %s]\\n' \"$code\" ;; *) echo Cancelled ;; esac; printf 'Then run Language Servers: Restart from the palette (Ctrl+Shift+P). Press Enter to close. '; read _"
+                ),
+            ],
+        )
     }
 }
 
@@ -850,7 +1257,209 @@ mod tests {
             .notice
             .as_deref()
             .unwrap()
-            .contains("modules.lsp.servers.rust"));
+            .contains("Install for This File"));
+    }
+
+    #[test]
+    fn server_progress_shows_in_the_footer_until_the_work_ends() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = super::super::tests::shell();
+        let (key, _) = open(&mut s, d.path(), "A.java", "class A {}\n");
+        let progress = |kind: serde_json::Value| lsp::Event::Progress {
+            lang: "java".into(),
+            token: "t".into(),
+            step: serde_json::from_value::<ProgressJson>(kind).unwrap().0,
+        };
+        s.on_lsp_event(progress(
+            serde_json::json!({"begin": ["Importing Maven project", 0]}),
+        ));
+        let status = |s: &Shell| s.editors[&key].state.server_status.clone();
+        let lang = s.editors[&key].state.lang;
+        assert_eq!(lang, "java");
+        assert_eq!(
+            status(&s).as_deref(),
+            Some("java: Importing Maven project 0%")
+        );
+        s.on_lsp_event(progress(serde_json::json!({"report": 42})));
+        assert_eq!(
+            status(&s).as_deref(),
+            Some("java: Importing Maven project 42%")
+        );
+        s.on_lsp_event(progress(serde_json::json!({"end": true})));
+        assert_eq!(status(&s), None, "ready: nothing is shown");
+        // A report for work that never began is ignored.
+        s.on_lsp_event(progress(serde_json::json!({"report": 5})));
+        assert_eq!(status(&s), None);
+    }
+
+    struct ProgressJson(lsp::ProgressStep);
+
+    impl<'de> serde::Deserialize<'de> for ProgressJson {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            let v = serde_json::Value::deserialize(d)?;
+            let step = if let Some(b) = v.get("begin") {
+                lsp::ProgressStep::Begin {
+                    title: b[0].as_str().unwrap_or_default().to_owned(),
+                    message: None,
+                    percentage: b[1].as_u64().map(|p| p as u32),
+                }
+            } else if let Some(r) = v.get("report") {
+                lsp::ProgressStep::Report {
+                    message: None,
+                    percentage: r.as_u64().map(|p| p as u32),
+                }
+            } else {
+                lsp::ProgressStep::End { message: None }
+            };
+            Ok(Self(step))
+        }
+    }
+
+    #[test]
+    fn the_status_says_what_each_open_language_has_and_how_to_get_it() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = super::super::tests::shell();
+        assert_eq!(s.lsp_status_text(), "open a file in the editor first");
+        open(&mut s, d.path(), "A.java", "class A {}\n");
+        open(&mut s, d.path(), "b.zig", "const x = 1;\n");
+        s.lsp_settings.auto = false;
+        let text = s.lsp_status_text();
+        // With auto-detection off there is no server and the line names the way out for each language.
+        assert!(text.contains("java:"), "{text}");
+        assert!(!text.contains("running"), "{text}");
+        s.lsp_settings.disabled.push("java".into());
+        assert!(s.lsp_status_text().contains("switched off"));
+    }
+
+    /// Downloads the real server (about 50 MB): run with `cargo test -p mahzenterm-app real_jdtls -- --ignored`.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs network access and downloads about 50 MB"]
+    fn real_jdtls_downloads_checks_and_unpacks() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let dest = std::env::temp_dir().join(format!("mz-jdtls-{}", std::process::id()));
+        let (prog, args) = jdtls_download_script(&dest);
+        let mut child = Command::new(prog)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"y\n\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("Installed."), "{text}");
+        assert!(dest.join("bin/jdtls").is_file(), "{text}");
+        let path = mahzenterm_platform::path_with_managed_tools(None, dest.parent());
+        let _ = path;
+        eprintln!("jdtls unpacked into {}", dest.display());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_install_script_runs_the_command_only_after_a_yes() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let run = |answer: &str| {
+            let (prog, args) = confirm_install_script("echo INSTALLING");
+            let mut child = Command::new(prog)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(format!("{answer}\n\n").as_bytes())
+                .unwrap();
+            String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+        };
+        let yes = run("y");
+        assert!(yes.contains("About to run:\n  echo INSTALLING"), "{yes}");
+        assert!(yes.contains("INSTALLING\n"), "{yes}");
+        assert!(yes.contains("exit code 0"), "{yes}");
+        let no = run("n");
+        assert!(no.contains("Cancelled"), "{no}");
+        assert!(!no.contains("INSTALLING\n[finished"), "{no}");
+        assert!(!no.contains("exit code"), "{no}");
+    }
+
+    #[test]
+    fn the_language_list_names_every_language_with_its_state() {
+        let mut s = super::super::tests::shell();
+        s.open_language_picker();
+        let f = s.finder.as_ref().expect("the list is open");
+        assert!(f.items.len() >= 30, "{}", f.items.len());
+        let java = f
+            .items
+            .iter()
+            .find(|i| i.path.starts_with("java  "))
+            .unwrap();
+        assert!(java.path.contains("jdtls"), "{}", java.path);
+        assert!(
+            java.path.contains("installed") || java.path.contains("not installed"),
+            "{}",
+            java.path
+        );
+        // Asking to install something no package manager can install explains itself and opens nothing.
+        let tabs = s.window.tabs.len();
+        s.problem = None;
+        s.install_language("brainfuck");
+        assert!(s.problem.is_some());
+        assert_eq!(s.window.tabs.len(), tabs);
+    }
+
+    #[test]
+    fn installing_a_server_needs_an_editor_and_a_language_with_a_way_in() {
+        let mut s = super::super::tests::shell();
+        s.lsp_install();
+        assert_eq!(
+            s.problem.as_deref(),
+            Some("open a file in the editor first")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_nobody_uses_is_stopped_and_comes_back_when_its_file_is_focused() {
+        use std::time::{Duration, Instant};
+        let d = tempfile::tempdir().unwrap();
+        let mut s = super::super::tests::shell();
+        let (key, _) = open(&mut s, d.path(), "a.rs", "fn a() {}\n");
+        // A stand-in server: any program that stays alive.
+        let fake = lsp::Server {
+            command: "sleep".into(),
+            args: vec!["60".into()],
+        };
+        let client = lsp::Client::start("rust", &fake, d.path(), s.lsp_tx.clone()).unwrap();
+        s.lsp_clients.insert("rust".into(), client);
+        s.lsp_used.insert("rust".into(), Instant::now());
+        s.lsp_settings.idle_minutes = 15;
+        // Soon after use: kept.
+        s.lsp_idle_check(Instant::now() + Duration::from_secs(14 * 60));
+        assert!(s.lsp_clients.contains_key("rust"));
+        // Idle for the limit: stopped, remembered as stopped, the open file stays.
+        s.lsp_idle_check(Instant::now() + Duration::from_secs(16 * 60));
+        assert!(!s.lsp_clients.contains_key("rust"));
+        assert!(s.lsp_stopped.contains("rust"));
+        assert!(s.editors.contains_key(&key));
+        // Focusing the file again starts the server again.
+        s.lsp_settings.servers.insert("rust".into(), fake.clone());
+        s.set_focus(key);
+        s.lsp_follow_focus();
+        assert!(s.lsp_clients.contains_key("rust"), "back on focus");
+        assert!(!s.lsp_stopped.contains("rust"));
+        s.lsp_clients.remove("rust");
+        // 0 minutes means never.
+        let client = lsp::Client::start("rust", &fake, d.path(), s.lsp_tx.clone()).unwrap();
+        s.lsp_clients.insert("rust".into(), client);
+        s.lsp_settings.idle_minutes = 0;
+        s.lsp_idle_check(Instant::now() + Duration::from_secs(10_000 * 60));
+        assert!(s.lsp_clients.contains_key("rust"));
     }
 
     #[test]
@@ -1137,7 +1746,7 @@ mod tests {
             .notice
             .as_deref()
             .unwrap()
-            .contains("modules.lsp.servers.rust"));
+            .contains("Install for This File"));
         // Typing never complains: no server, no request, no message.
         s.editors.get_mut(&key).unwrap().state.type_text("x");
         let _ = s.lsp_auto_schedule(key);

@@ -17,6 +17,16 @@ use crate::chrome;
 const TAB_H: f32 = 33.0;
 /// Text size in bars.
 const BAR_TEXT: f32 = 12.0;
+
+/// `content` in a box `chars` monospace characters wide, aligned to the right edge.
+fn fixed_width<'a>(content: impl Into<Element<'a, Message>>, chars: usize) -> Element<'a, Message> {
+    container(content)
+        .width(Length::Fixed(
+            fonts::ADVANCE_EM * BAR_TEXT * chars as f32 + 1.0,
+        ))
+        .align_x(Alignment::End)
+        .into()
+}
 /// Thickness of the invisible window-resize border.
 const EDGE: f32 = 4.0;
 const CORNER: f32 = 12.0;
@@ -232,13 +242,24 @@ impl Shell {
         } else {
             t.accent
         });
-        let value = text(shown)
-            .size(BAR_TEXT)
-            .wrapping(NOWRAP)
-            .color(color.unwrap_or(t.text));
+        // The value sits in a box as wide as its longest form, right-aligned, so a change from "9%" to "10%" or
+        // "999 MB" to "1.2 GB" does not push the widgets beside it.
+        let widest = match (label, def.style) {
+            ("CPU", _) => 4,
+            ("MEM", WidgetStyle::Text | WidgetStyle::Chip) => 19,
+            ("MEM", _) => 8,
+            _ => shown.chars().count(),
+        };
+        let value = fixed_width(
+            text(shown)
+                .size(BAR_TEXT)
+                .wrapping(NOWRAP)
+                .color(color.unwrap_or(t.text)),
+            widest,
+        );
         let inner: Element<'a, Message> =
             if matches!(def.style, WidgetStyle::Text | WidgetStyle::Chip) {
-                value.into()
+                value
             } else {
                 row![gauge(pct, tone, t), value]
                     .spacing(7)
@@ -418,19 +439,39 @@ impl Shell {
                 };
                 self.meter(&def, "MEM", pct, shown)
             }
-            WidgetKind::Load => {
-                let v = text(format!("{:.2}", self.stats.load))
+            WidgetKind::App => {
+                let v = fixed_width(
+                    text(format!(
+                        "{}  {:.0}%",
+                        human_bytes(self.stats.app_mem),
+                        self.stats.app_cpu
+                    ))
                     .size(BAR_TEXT)
                     .wrapping(NOWRAP)
-                    .color(tint.unwrap_or(t.text));
-                self.compose(&def, "LOAD", v.into())
+                    .color(tint.unwrap_or(t.text)),
+                    14,
+                );
+                self.compose(&def, "APP", v)
+            }
+            WidgetKind::Load => {
+                let v = fixed_width(
+                    text(format!("{:.2}", self.stats.load))
+                        .size(BAR_TEXT)
+                        .wrapping(NOWRAP)
+                        .color(tint.unwrap_or(t.text)),
+                    5,
+                );
+                self.compose(&def, "LOAD", v)
             }
             WidgetKind::Uptime => {
-                let v = text(human_uptime(self.stats.uptime_secs))
-                    .size(BAR_TEXT)
-                    .wrapping(NOWRAP)
-                    .color(tint.unwrap_or(t.text));
-                self.compose(&def, "UP", v.into())
+                let v = fixed_width(
+                    text(human_uptime(self.stats.uptime_secs))
+                        .size(BAR_TEXT)
+                        .wrapping(NOWRAP)
+                        .color(tint.unwrap_or(t.text)),
+                    9,
+                );
+                self.compose(&def, "UP", v)
             }
             WidgetKind::Clock => {
                 let pattern = def.format.as_deref().unwrap_or("%H:%M");
@@ -689,12 +730,26 @@ impl Shell {
             }
             // The active tab takes the terminal's background, so it flows into the content, and carries an
             // accent line on top.
-            let accent = container(Space::new())
+            // The line of the tab just chosen grows from its middle (a fixed full line when nothing moves).
+            let grown = self.motion.tab_line(tab.id, std::time::Instant::now());
+            let bar_line = container(Space::new())
                 .width(Length::Fill)
                 .height(Length::Fixed(2.0))
                 .style(move |_| {
                     container::background(if active { t.accent } else { Color::TRANSPARENT })
                 });
+            let accent: Element<'_, Message> = if active && grown < 1.0 {
+                let side = (((1.0 - grown) * 50.0).round() as u16).max(1);
+                let mid = (grown * 100.0).round().max(1.0) as u16;
+                row![
+                    Space::new().width(Length::FillPortion(side)),
+                    container(bar_line).width(Length::FillPortion(mid)),
+                    Space::new().width(Length::FillPortion(side)),
+                ]
+                .into()
+            } else {
+                bar_line.into()
+            };
             tabs = tabs.push(
                 container(column![accent, line])
                     .width(Length::Fixed(cfg.tab_width))
@@ -717,6 +772,28 @@ impl Shell {
                     .align_y(Alignment::Center),
             );
         }
+        // With several workspaces a chip names the shown one; a click goes to the next.
+        let chip: Element<'_, Message> = match self.workspace_label() {
+            Some(label) => container(
+                button(
+                    text(format!("\u{25a3} {label}"))
+                        .size(12)
+                        .wrapping(NOWRAP)
+                        .color(t.accent),
+                )
+                .on_press(Message::RunCommand("workspace.next".into()))
+                .padding(Padding::from([3.0, 9.0]))
+                .style(move |_, status| super::flat_button(t, status, false, false)),
+            )
+            .height(Length::Fill)
+            .align_y(Alignment::Center)
+            .padding(Padding {
+                right: 10.0,
+                ..Padding::ZERO
+            })
+            .into(),
+            None => Space::new().into(),
+        };
         let bar = row![
             container(self.group(&cfg.left, 12.0))
                 .height(Length::Fill)
@@ -725,6 +802,7 @@ impl Shell {
                     right: 14.0,
                     ..Padding::ZERO
                 }),
+            chip,
             container(tabs).height(Length::Fill).align_y(Alignment::End),
             Space::new().width(Length::Fill),
             container(self.group(&cfg.right, 12.0))

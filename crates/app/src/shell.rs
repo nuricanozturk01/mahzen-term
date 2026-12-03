@@ -19,7 +19,9 @@ use iced::{
 };
 use mahzenterm_core::command::{Chord, Keymap, Registry, Resolution};
 use mahzenterm_core::config::{Config, Loader, Osc52Policy};
-use mahzenterm_core::workspace::{Axis, Direction, PaneId, PaneKind, Tab, TabId, Window};
+use mahzenterm_core::workspace::{
+    Axis, Direction, PaneId, PaneKind, Tab, TabId, Window, Workspaces,
+};
 use mahzenterm_platform::Stats;
 use mahzenterm_term::{Palette as TermPalette, Session, Size as TermSize, Snapshot, SpawnOptions};
 use mahzenterm_ui_kit::{Metrics, TerminalView, Theme, Themes, Tokens, ViewAction};
@@ -47,7 +49,9 @@ mod finder;
 mod git_panel;
 mod keys_panel;
 mod kube_panel;
+mod latency;
 mod lsp;
+mod motion;
 mod profiles;
 mod project_panel;
 mod sessions_card;
@@ -55,6 +59,7 @@ mod store_panel;
 mod surface;
 mod usage_card;
 mod widgets;
+mod workspaces;
 use bars::Bars;
 
 const TAB_BAR_H: f32 = 40.0;
@@ -144,9 +149,16 @@ struct PaneRuntime {
     cwd_checked: Instant,
     /// A directory check was skipped by the throttle; a one-shot timer finishes it (no timer while idle).
     cwd_dirty: bool,
+    /// When the picture was last rebuilt from the session, and whether a rebuild is already queued: output that
+    /// floods in (a `yes`, a build log) is drawn at most about 60 times a second, not once per chunk.
+    last_refresh: Instant,
+    refresh_queued: bool,
     key: PaneKey,
     wake: mpsc::UnboundedSender<PaneKey>,
 }
+
+/// Shortest time between two rebuilds of a pane's picture (about 60 per second).
+const MIN_REFRESH_GAP: Duration = Duration::from_millis(16);
 
 /// How often the working directory is re-read from the OS (cheap, but not worth doing per output chunk).
 const CWD_POLL: Duration = Duration::from_millis(500);
@@ -229,6 +241,8 @@ impl PaneRuntime {
             cwd_label: None,
             cwd_checked: Instant::now() - CWD_POLL,
             cwd_dirty: false,
+            last_refresh: Instant::now() - MIN_REFRESH_GAP,
+            refresh_queued: false,
             key,
             wake,
         }
@@ -332,6 +346,8 @@ struct Drag {
 /// Root application state.
 pub struct Shell {
     window: Window,
+    /// The other workspaces; `window` is the shown one.
+    workspaces: Workspaces,
     runtimes: HashMap<PaneKey, PaneRuntime>,
     registry: Registry,
     keymap: Keymap,
@@ -383,7 +399,33 @@ pub struct Shell {
     project: Option<crate::project::Project>,
     /// Languages whose "install a language server" hint was already shown.
     lsp_hinted: std::collections::HashSet<String>,
+    /// The editor file the explorer last followed, so it only moves when the focused file changes.
+    explorer_followed: Option<(PaneKey, PathBuf)>,
+    /// Workspaces shown in windows of their own (window to workspace id), the id the main window shows, the sizes of
+    /// those windows and the window that has the keyboard focus (see `workspaces.rs`).
+    ws_windows: HashMap<window::Id, u64>,
+    win_sizes: HashMap<window::Id, Size>,
+    main_ws: u64,
+    last_focused: Option<window::Id>,
+    /// Short effects at start, on switching and when overlays open (see `motion.rs`).
+    motion: motion::Motion,
+    /// Key to screen timing, on only with `MAHZENTERM_LATENCY=1` (see `latency.rs`).
+    latency: Option<latency::Latency>,
+    /// Text a key handler wants on the clipboard (handlers cannot return a task); sent after the message.
+    clip_out: Option<String>,
+    /// Windows that have the keyboard focus. Empty: the app is in the background and polls slowly.
+    focused_windows: std::collections::HashSet<window::Id>,
+    saw_focus_event: bool,
+    /// Language server error logs by language, and the long-running work servers report (language, token) to title.
+    lsp_logs: std::collections::BTreeMap<String, PathBuf>,
+    lsp_progress: std::collections::BTreeMap<(String, String), String>,
     lsp_tx: mpsc::UnboundedSender<mahzenterm_lsp::Event>,
+    /// When each language's server was last used, the languages stopped for being idle, and whether a check is queued.
+    lsp_used: std::collections::HashMap<String, std::time::Instant>,
+    lsp_stopped: std::collections::HashSet<String>,
+    /// When a language without a running server was last checked for a newly installed one.
+    lsp_probed: std::collections::HashMap<String, std::time::Instant>,
+    lsp_idle_armed: bool,
     lsp_rx: lsp::EventRx,
     git_panel: Option<mahzenterm_git::Panel>,
     keys_panel: Option<keys_panel::KeysPanel>,
@@ -624,6 +666,8 @@ pub enum Message {
     OpenSurfaceWindow(Surface),
     /// The user asked to close a window / a window closed.
     CloseRequested(window::Id),
+    /// A window gained or lost the keyboard focus (background work slows down while none has it).
+    WindowFocus(window::Id, bool),
     WindowClosed(window::Id),
     View(PaneKey, ViewAction),
     Paste(Option<String>),
@@ -632,6 +676,10 @@ pub enum Message {
     PasteTo(PaneKey, Option<String>),
     Lsp(mahzenterm_lsp::Event),
     LspFlush(PaneKey),
+    /// Time to look for language servers nobody uses.
+    LspIdleCheck,
+    /// A frame while an effect runs (nothing is requested while idle).
+    Frame,
     LspAuto(PaneKey, mahzenterm_editor::Auto, u64),
     GitEntries(PathBuf, Result<Vec<mahzenterm_git::Entry>, String>, String),
     GitBranches(Result<Vec<mahzenterm_git::Branch>, String>),
@@ -762,6 +810,7 @@ impl Shell {
             decorations: !shell.bars.custom_titlebar,
             // Closing the main window goes through `quit`, which saves the layout first.
             exit_on_close_request: false,
+            icon: crate::app_icon(),
             ..window::Settings::default()
         });
         shell.main_window = Some(id);
@@ -850,6 +899,11 @@ impl Shell {
         if problem.is_none() && !issues.is_empty() {
             problem = Some(format!("key binding problem: {:?}", issues[0]));
         }
+        if problem.is_none() {
+            if let Some(first) = mahzenterm_core::languages::load_problems().first() {
+                problem = Some(format!("language pack: {first}"));
+            }
+        }
         let wanted = state
             .theme
             .clone()
@@ -871,12 +925,24 @@ impl Shell {
             .unwrap_or(config.terminal.font_size)
             .clamp(MIN_FONT, MAX_FONT);
         let mut window = Window::new();
+        let mut workspaces = Workspaces::new();
         if config.session.restore {
             if let Some(saved) = state.window.clone() {
                 window = saved;
                 sanitize_window(&mut window);
             }
+            if let Some(mut saved) = state.workspaces.clone() {
+                let mut shown = window.clone();
+                for w in saved.parked_windows_mut() {
+                    sanitize_window(w);
+                }
+                if saved.validate(&shown).is_ok() {
+                    std::mem::swap(&mut shown, &mut window);
+                    workspaces = saved;
+                }
+            }
         }
+        let main_ws = workspaces.id(workspaces.current()).unwrap_or(0);
         let (tx, rx) = mpsc::unbounded::<PaneKey>();
         let (feed_tx, feed_rx) = mpsc::unbounded::<Feed>();
         // Tests build shells without a state writer and must not read the user's profile folder.
@@ -929,6 +995,7 @@ impl Shell {
         let (lsp_tx, lsp_rx) = mpsc::unbounded();
         let mut shell = Self {
             window,
+            workspaces,
             runtimes: HashMap::new(),
             registry,
             keymap,
@@ -970,7 +1037,29 @@ impl Shell {
             rename_pending: HashMap::new(),
             project: None,
             lsp_hinted: std::collections::HashSet::new(),
+            explorer_followed: None,
+            clip_out: None,
+            ws_windows: HashMap::new(),
+            win_sizes: HashMap::new(),
+            main_ws,
+            last_focused: None,
+            motion: {
+                let mut m = motion::Motion::new(config.appearance.reduced_motion);
+                if real_start {
+                    m.start(Instant::now());
+                }
+                m
+            },
+            latency: std::env::var_os("MAHZENTERM_LATENCY").map(|_| latency::Latency::default()),
+            focused_windows: std::collections::HashSet::new(),
+            saw_focus_event: false,
+            lsp_logs: std::collections::BTreeMap::new(),
+            lsp_progress: std::collections::BTreeMap::new(),
             lsp_tx,
+            lsp_used: std::collections::HashMap::new(),
+            lsp_stopped: std::collections::HashSet::new(),
+            lsp_probed: std::collections::HashMap::new(),
+            lsp_idle_armed: false,
             lsp_rx: Arc::new(Mutex::new(Some(lsp_rx))),
             git_panel: None,
             keys_panel: None,
@@ -1078,7 +1167,10 @@ impl Shell {
 
     /// Tell the feed thread what the visible widgets need (a no-op when nothing changed).
     fn refresh_feed(&mut self) {
-        let plan = feed::plan(&self.bars.tabbar, &self.bars.statusbar, &self.bars.widgets);
+        // Before the first focus event arrives the app counts as active.
+        let background = self.focused_windows.is_empty() && self.saw_focus_event;
+        let plan = feed::plan(&self.bars.tabbar, &self.bars.statusbar, &self.bars.widgets)
+            .for_background(background);
         if plan != self.last_plan {
             self.feeder.set(plan.clone());
             self.last_plan = plan;
@@ -1124,9 +1216,8 @@ impl Shell {
     /// Bring runtimes in line with the model: drop dead panes, spawn missing ones, resize the active tab's grids.
     fn sync(&mut self) {
         let mut live: HashSet<PaneKey> = self
-            .window
-            .tabs
-            .iter()
+            .all_windows()
+            .flat_map(|w| w.tabs.iter())
             .flat_map(|t| t.pane_ids().into_iter().map(move |p| (t.id, p)))
             .collect();
         live.extend(self.detached.values().copied()); // panes in their own windows keep running
@@ -1159,6 +1250,7 @@ impl Shell {
                 self.runtimes.insert(key, rt);
             }
         }
+        self.sync_workspace_windows();
     }
 
     fn invalidate_active(&mut self) {
@@ -1176,10 +1268,14 @@ impl Shell {
             "tabs.multiple" => self.window.tabs.len() > 1,
             "panes.multiple" => tab.pane_ids().len() > 1,
             "pane.zoomed" => tab.zoomed.is_some(),
+            "workspaces.multiple" => self.workspaces.len() > 1,
             "editor.focused" => self.editor_key_of(self.focused_key()),
             n => {
                 if let Some(k) = n.strip_prefix("panes.count_ge_") {
                     return k.parse::<usize>().is_ok_and(|k| tab.pane_ids().len() >= k);
+                }
+                if let Some(k) = n.strip_prefix("workspaces.count_ge_") {
+                    return k.parse::<usize>().is_ok_and(|k| self.workspaces.len() >= k);
                 }
                 n.strip_prefix("tabs.count_ge_")
                     .and_then(|k| k.parse::<usize>().ok())
@@ -1227,8 +1323,12 @@ impl Shell {
 
     /// Save the layout, wait for the state file to be written, stop all sessions and exit.
     fn quit(&mut self) -> Task<Message> {
-        let all: Vec<TabId> = self.window.tabs.iter().map(|t| t.id).collect();
-        let keys = self.panes_of_tabs(&all);
+        let all: Vec<TabId> = self
+            .all_windows()
+            .flat_map(|w| w.tabs.iter().map(|t| t.id))
+            .collect();
+        let mut keys = self.panes_of_tabs(&all);
+        keys.extend(self.detached.values().copied()); // editors in their own windows count too
         if self.stop_close_for_unsaved(&keys) {
             return Task::none();
         }
@@ -1261,8 +1361,27 @@ impl Shell {
                 }
             }
         }
+        let mut workspaces = self.workspaces.clone();
+        for w in workspaces.parked_windows_mut() {
+            for tab in &mut w.tabs {
+                for pid in tab.pane_ids() {
+                    let cwd = self
+                        .runtimes
+                        .get(&(tab.id, pid))
+                        .and_then(PaneRuntime::session)
+                        .and_then(Session::pid)
+                        .and_then(mahzenterm_platform::process_cwd);
+                    if let (Some(cwd), Some(pane)) = (cwd, tab.pane_mut(pid)) {
+                        if let PaneKind::Terminal { cwd: slot, .. } = &mut pane.kind {
+                            *slot = Some(cwd);
+                        }
+                    }
+                }
+            }
+        }
         let snapshot = State {
             version: state::VERSION,
+            workspaces: (workspaces.len() > 1).then_some(workspaces),
             theme: Some(self.theme_id.clone()),
             font_size: Some(self.font_size),
             recent: self.state.recent.clone(),
@@ -1441,6 +1560,7 @@ impl Shell {
 
     /// Apply a config reload: key bindings, font, shell and theme follow real edits to the file.
     fn apply_config(&mut self, config: &Config, problem: Option<String>) {
+        self.motion.set_reduced(config.appearance.reduced_motion);
         let (keymap, issues) = Keymap::build(&self.registry, &config.keys);
         self.keymap = keymap;
         self.shell.clone_from(&config.terminal.shell);
@@ -1589,6 +1709,9 @@ impl Shell {
             mahzenterm_git::id::PANEL => return self.open_git_panel(),
             mahzenterm_docker::id::PANEL => return self.open_docker_panel(),
             mahzenterm_lsp::id::RESTART => self.lsp_restart(),
+            mahzenterm_lsp::id::STATUS => self.lsp_status(),
+            mahzenterm_lsp::id::INSTALL => self.lsp_install(),
+            mahzenterm_lsp::id::BROWSE => self.open_language_picker(),
             mahzenterm_plugins::id::RESCAN => self.reload_plugins(),
             mahzenterm_project_search::id::QUICK_OPEN => {
                 return self.open_finder(finder::Mode::Files)
@@ -1616,7 +1739,7 @@ impl Shell {
             }
             mahzenterm_explorer::id::TOGGLE => self.toggle_explorer(),
             mahzenterm_explorer::id::FOCUS => self.focus_explorer(),
-            mahzenterm_editor_bridge::id::OPEN_HERE => self.open_editor_here(),
+            mahzenterm_editor_bridge::id::OPEN_HERE => return self.open_editor_here(),
             mahzenterm_tui_store::id::OPEN => return self.toggle_store(),
             mahzenterm_kubernetes::id::PODS => {
                 return self.open_kube(mahzenterm_kubernetes::Mode::Pods)
@@ -1755,6 +1878,8 @@ impl Shell {
                         self.sync();
                         self.invalidate_active();
                     }
+                } else if let Some(task) = self.run_workspace_command(other) {
+                    return task;
                 } else if let Some(w) = Widget::from_command(other) {
                     self.toggle_widget(w);
                 } else if let Some(profile) = self.profile_cmds.get(other).cloned() {
@@ -1770,6 +1895,9 @@ impl Shell {
     }
 
     pub fn title(&self, id: window::Id) -> String {
+        if let Some(t) = self.workspace_window_title(id) {
+            return t;
+        }
         if let Some(t) = self.detached_title(id) {
             return t;
         }
@@ -1804,6 +1932,10 @@ impl Shell {
         {
             subs.push(event::listen_with(drag_event));
         }
+        // Frames are asked for only while an effect runs: an idle app draws nothing.
+        if self.motion.active(Instant::now()) {
+            subs.push(window::frames().map(|_| Message::Frame));
+        }
         subs.push(Subscription::run_with(
             FeedSource(self.feed_rx.clone()),
             feed_stream,
@@ -1815,12 +1947,29 @@ impl Shell {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        // A message that belongs to a workspace window other than the main one is handled with that workspace as
+        // the current one, then the main window's workspace is current again (see `workspaces.rs`).
+        let entered = self.enter_workspace_of(&message);
         let task = self.update_inner(message);
+        if entered {
+            self.leave_workspace_window();
+        }
+        self.motion.observe(
+            Instant::now(),
+            self.window.active,
+            self.workspaces.current(),
+            self.overlay_open(),
+        );
+        self.follow_editor_in_explorer();
         self.queue_editor_loads();
         let editor_task = self.editor_tasks();
         let widget_task = self.widget_tasks();
         let lsp_task = self.lsp_sync();
-        let task = Task::batch([task, editor_task, widget_task, lsp_task]);
+        let clip_task = self
+            .clip_out
+            .take()
+            .map_or_else(Task::none, clipboard::write);
+        let task = Task::batch([task, editor_task, widget_task, lsp_task, clip_task]);
         self.sync_usage_worker();
         self.sync_sessions_worker();
         self.sync_watch();
@@ -1946,6 +2095,22 @@ impl Shell {
                     return self.close_pane(key);
                 }
                 if let Some(rt) = self.runtimes.get_mut(&key) {
+                    // Too soon after the last rebuild: queue one for later and let more output pile up meanwhile.
+                    let wait = MIN_REFRESH_GAP.saturating_sub(rt.last_refresh.elapsed());
+                    if !wait.is_zero() {
+                        if rt.refresh_queued {
+                            return Task::none();
+                        }
+                        rt.refresh_queued = true;
+                        return Task::perform(crate::offload::sleep(wait), move |()| {
+                            Message::Wake(key)
+                        });
+                    }
+                    rt.refresh_queued = false;
+                    rt.last_refresh = Instant::now();
+                    if let Some(l) = self.latency.as_mut() {
+                        l.output_ready(rt.last_refresh);
+                    }
                     let before = rt.cwd_label.clone();
                     rt.refresh();
                     if rt.cwd_label != before {
@@ -1969,6 +2134,8 @@ impl Shell {
                 if self.main_window.is_none_or(|m| m == id) {
                     self.win_size = size;
                     self.sync();
+                } else if self.workspace_window_resized(id, size) {
+                    // a workspace window: its terminals follow its size
                 } else {
                     self.resize_detached(id, size);
                 }
@@ -1976,6 +2143,8 @@ impl Shell {
             Message::Noop => {}
             Message::Lsp(ev) => self.on_lsp_event(ev),
             Message::LspFlush(key) => return self.on_lsp_flush(key),
+            Message::LspIdleCheck => self.lsp_idle_check(std::time::Instant::now()),
+            Message::Frame => {}
             Message::LspAuto(key, auto, seq) => self.on_lsp_auto(key, auto, seq),
             Message::GitEntries(root, e, b) => self.on_git_entries(&root, e, b),
             Message::GitBranches(r) => self.on_git_branches(r),
@@ -1999,6 +2168,21 @@ impl Shell {
             Message::EditorPaste(key, t) => self.editor_paste(key, t),
             Message::OpenSurfaceTab(s) => self.open_surface_tab(s),
             Message::OpenSurfaceWindow(s) => return self.open_surface_window(s),
+            Message::WindowFocus(id, on) => {
+                if on {
+                    self.focus_window(id);
+                }
+                self.saw_focus_event = true;
+                let was_active = !self.focused_windows.is_empty();
+                if on {
+                    self.focused_windows.insert(id);
+                } else {
+                    self.focused_windows.remove(&id);
+                }
+                if was_active != !self.focused_windows.is_empty() {
+                    self.refresh_feed();
+                }
+            }
             Message::CloseRequested(id) => {
                 // The main window ends the program (saving first); other windows close themselves.
                 if self.main_window == Some(id) {
@@ -2007,6 +2191,9 @@ impl Shell {
             }
             Message::WindowClosed(id) => {
                 self.windows.remove(&id);
+                if self.workspace_window_closed(id) {
+                    return Task::none();
+                }
                 self.reattach(id);
             }
             Message::FocusPane(key) => {
@@ -2382,6 +2569,9 @@ impl Shell {
             if let Some(session) = self.focused_runtime().and_then(PaneRuntime::session) {
                 session.select_clear();
                 session.send_key(k, m);
+                if let Some(l) = self.latency.as_mut() {
+                    l.key_sent(std::time::Instant::now());
+                }
             }
         }
         Task::none()
@@ -2389,10 +2579,63 @@ impl Shell {
 
     /// What a window shows: the workspace in the main window, a surface in the others.
     pub fn view(&self, id: window::Id) -> Element<'_, Message> {
+        if self.ws_windows.contains_key(&id) {
+            return self.workspace_window_view(id);
+        }
         if self.main_window.is_some_and(|m| m != id) {
             return self.surface_window_view(id);
         }
-        self.main_view()
+        self.with_motion(self.main_view())
+    }
+
+    /// Whether a list or panel is open over the content.
+    fn overlay_open(&self) -> bool {
+        self.palette.is_some()
+            || self.finder.is_some()
+            || self.store.is_some()
+            || self.keys_panel.is_some()
+            || self.git_panel.is_some()
+            || self.docker_panel.is_some()
+            || self.kube_panel.is_some()
+    }
+
+    /// The window content with the running effects on top: the fade cover and the light sweeping over the top edge.
+    fn with_motion<'a>(&'a self, content: Element<'a, Message>) -> Element<'a, Message> {
+        let now = Instant::now();
+        let t = self.tokens;
+        let veil = self.motion.veil(now);
+        let sweep = self.motion.sweep(now);
+        if veil <= 0.0 && sweep.is_none() {
+            return content;
+        }
+        let mut layers = vec![content];
+        if veil > 0.0 {
+            layers.push(
+                container(Space::new())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| container::background(with_alpha(t.bg, veil)))
+                    .into(),
+            );
+        }
+        if let Some(p) = sweep {
+            // A short bright line with a faint wider glow, travelling once from the left edge to the right.
+            let width = self.win_size.width.max(1.0);
+            let len = (width * 0.22).max(80.0);
+            let x = p * (width + len) - len;
+            let bar = |h: f32, alpha: f32| -> Element<'a, Message> {
+                pin(container(Space::new())
+                    .width(Length::Fixed(len))
+                    .height(Length::Fixed(h))
+                    .style(move |_| container::background(with_alpha(t.accent, alpha))))
+                .x(x)
+                .y(0.0)
+                .into()
+            };
+            layers.push(bar(6.0, 0.12));
+            layers.push(bar(2.0, 0.9));
+        }
+        iced::widget::stack(layers).into()
     }
 
     fn main_view(&self) -> Element<'_, Message> {
@@ -2560,7 +2803,8 @@ impl Shell {
                     &self.keymap,
                     &self.themes,
                     &self.theme_cmds,
-                    t
+                    t,
+                    self.motion.overlay_dy(Instant::now())
                 )
             ]
             .into(),
@@ -2739,6 +2983,8 @@ impl Shell {
 fn key_event(event: Event, status: event::Status, id: window::Id) -> Option<Message> {
     match (event, status) {
         (Event::Keyboard(k), event::Status::Ignored) => Some(Message::KeyIn(id, k)),
+        (Event::Window(window::Event::Focused), _) => Some(Message::WindowFocus(id, true)),
+        (Event::Window(window::Event::Unfocused), _) => Some(Message::WindowFocus(id, false)),
         _ => None,
     }
 }

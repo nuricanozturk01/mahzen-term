@@ -70,6 +70,13 @@ jobs:
           cp "target/${{ matrix.target }}/release/mahzenterm-app" "dist/$name/mahzenterm"
           cp "target/${{ matrix.target }}/release/tf" "dist/$name/tf"
           cp README.md LICENSE-APACHE LICENSE-MIT "dist/$name/"
+          # Icons and desktop entry (Linux: copy `share/` into ~/.local/share; macOS: the .icns is for a future .app bundle).
+          mkdir -p "dist/$name/share/icons/hicolor/256x256/apps" "dist/$name/share/icons/hicolor/512x512/apps" "dist/$name/share/applications"
+          cp assets/icon/png/256x256.png "dist/$name/share/icons/hicolor/256x256/apps/mahzenterm.png"
+          cp assets/icon/png/512x512.png "dist/$name/share/icons/hicolor/512x512/apps/mahzenterm.png"
+          cp assets/icon/mahzenterm.svg "dist/$name/share/icons/mahzenterm.svg"
+          cp assets/icon/mahzenterm.icns "dist/$name/share/icons/mahzenterm.icns"
+          cp assets/linux/mahzenterm.desktop "dist/$name/share/applications/mahzenterm.desktop"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           cd dist
           if command -v sha256sum >/dev/null 2>&1; then sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"; else shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"; fi
@@ -82,6 +89,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/mahzenterm-app.exe" "dist/$name/mahzenterm.exe"
           Copy-Item "target/${{ matrix.target }}/release/tf.exe" "dist/$name/tf.exe"
+          Copy-Item "assets/icon/mahzenterm.ico" "dist/$name/mahzenterm.ico"
           Copy-Item README.md, LICENSE-APACHE, LICENSE-MIT "dist/$name/"
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
           $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()

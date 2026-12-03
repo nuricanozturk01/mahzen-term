@@ -138,12 +138,20 @@ pub(crate) fn initialize_params(root: &Path) -> Value {
                         "activeParameterSupport": true
                     }
                 },
+                "completion": {
+                    "completionItem": {
+                        "snippetSupport": false,
+                        "documentationFormat": ["plaintext"],
+                        "resolveSupport": {"properties": ["detail", "documentation", "additionalTextEdits"]}
+                    }
+                },
                 "rename": {"prepareSupport": false},
                 "formatting": {"dynamicRegistration": false},
                 "references": {"dynamicRegistration": false},
                 "documentSymbol": {"hierarchicalDocumentSymbolSupport": true}
             },
-            "workspace": {"workspaceEdit": {"documentChanges": true}}
+            "workspace": {"workspaceEdit": {"documentChanges": true}},
+            "window": {"workDoneProgress": true}
         }
     })
 }
@@ -154,6 +162,60 @@ pub(crate) fn did_open(path: &Path, lang: &str, text: &str) -> Value {
 
 pub(crate) fn did_change(path: &Path, version: i64, text: &str) -> Value {
     json!({"textDocument": {"uri": path_to_uri(path), "version": version}, "contentChanges": [{"text": text}]})
+}
+
+/// One replaced range, as an LSP incremental change: `(start line, start UTF-16 column, end line, end UTF-16 column, new text)`.
+pub type RangeChange = (usize, usize, usize, usize, String);
+
+/// The smallest single range that turns `old` into `new` (common start and end are kept). `None` when equal.
+pub fn single_change(old: &str, new: &str) -> Option<RangeChange> {
+    if old == new {
+        return None;
+    }
+    let (o, n): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+    let prefix = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+    let max_suffix = o.len().min(n.len()) - prefix;
+    let suffix = o
+        .iter()
+        .rev()
+        .zip(n.iter().rev())
+        .take(max_suffix)
+        .take_while(|(a, b)| a == b)
+        .count();
+    // (line, utf16 column) of a char index in `old`.
+    let at = |idx: usize| {
+        let mut line = 0;
+        let mut col = 0;
+        for c in &o[..idx] {
+            if *c == '\n' {
+                line += 1;
+                col = 0;
+            } else {
+                col += c.len_utf16();
+            }
+        }
+        (line, col)
+    };
+    let (sl, sc) = at(prefix);
+    let (el, ec) = at(o.len() - suffix);
+    let inserted: String = n[prefix..n.len() - suffix].iter().collect();
+    Some((sl, sc, el, ec, inserted))
+}
+
+pub(crate) fn did_change_range(path: &Path, version: i64, c: &RangeChange) -> Value {
+    json!({
+        "textDocument": {"uri": path_to_uri(path), "version": version},
+        "contentChanges": [{
+            "range": {"start": {"line": c.0, "character": c.1}, "end": {"line": c.2, "character": c.3}},
+            "text": c.4
+        }]
+    })
+}
+
+/// Whether an `initialize` answer says the server wants incremental changes (`textDocumentSync` 2 or `{change: 2}`).
+pub(crate) fn wants_incremental(init_result: &Value) -> bool {
+    let sync = &init_result["capabilities"]["textDocumentSync"];
+    sync.as_u64() == Some(2) || sync.get("change").and_then(Value::as_u64) == Some(2)
 }
 
 pub(crate) fn position_params(path: &Path, line: usize, utf16: usize) -> Value {
@@ -235,10 +297,14 @@ pub struct Completion {
     pub detail: String,
     /// Text to insert (snippet placeholders already reduced to plain text).
     pub insert: String,
+    /// Changes elsewhere in the file that come with it, such as the `import` line of a class (UTF-16 columns).
+    pub extra: Vec<TextEdit>,
 }
 
 /// Most completions kept from one answer.
-const MAX_COMPLETIONS: usize = 80;
+const MAX_COMPLETIONS: usize = 200;
+/// Most extra edits (imports) accepted with one suggestion.
+const MAX_EXTRA_EDITS: usize = 16;
 /// Most hover text kept (characters).
 const MAX_HOVER: usize = 1200;
 
@@ -311,8 +377,19 @@ pub fn parse_completions(result: &Value) -> Vec<Completion> {
             .map_or(&[][..], Vec::as_slice),
         _ => &[],
     };
-    items
+    // Servers rank their own suggestions with `sortText`; keeping that order matters when the list is cut.
+    let mut ranked: Vec<(&str, &Value)> = items
         .iter()
+        .map(|it| {
+            // Without `sortText` the server's own order stays (the sort below is stable).
+            let key = it.get("sortText").and_then(Value::as_str).unwrap_or("");
+            (key, it)
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(b.0));
+    ranked
+        .into_iter()
+        .map(|(_, it)| it)
         .filter_map(|it| {
             let label = it.get("label")?.as_str()?.trim().to_owned();
             if label.is_empty() {
@@ -338,10 +415,16 @@ pub fn parse_completions(result: &Value) -> Vec<Completion> {
                 .next()
                 .unwrap_or("")
                 .to_owned();
+            let extra = it
+                .get("additionalTextEdits")
+                .and_then(|e| parse_text_edits(e).ok())
+                .filter(|e| e.len() <= MAX_EXTRA_EDITS)
+                .unwrap_or_default();
             Some(Completion {
                 label,
                 detail,
                 insert,
+                extra,
             })
         })
         .take(MAX_COMPLETIONS)
@@ -740,6 +823,52 @@ pub(crate) fn reply_to_server_request(msg: &Value) -> Option<Value> {
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
+/// Cap on progress text: it goes to a status line.
+const MAX_PROGRESS_TEXT: usize = 120;
+
+fn progress_text(v: Option<&Value>) -> Option<String> {
+    let t: String = v?
+        .as_str()?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_PROGRESS_TEXT)
+        .collect();
+    (!t.trim().is_empty()).then_some(t)
+}
+
+fn parse_progress(lang: &str, params: &Value) -> Option<Event> {
+    use crate::ProgressStep;
+    let token = match params.get("token")? {
+        Value::String(s) => s.chars().take(80).collect(),
+        Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    let value = params.get("value")?;
+    let message = progress_text(value.get("message"));
+    let percentage = value
+        .get("percentage")
+        .and_then(Value::as_u64)
+        .map(|p| u32::try_from(p.min(100)).unwrap_or(100));
+    let step = match value.get("kind")?.as_str()? {
+        "begin" => ProgressStep::Begin {
+            title: progress_text(value.get("title")).unwrap_or_default(),
+            message,
+            percentage,
+        },
+        "report" => ProgressStep::Report {
+            message,
+            percentage,
+        },
+        "end" => ProgressStep::End { message },
+        _ => return None,
+    };
+    Some(Event::Progress {
+        lang: lang.to_owned(),
+        token,
+        step,
+    })
+}
+
 /// Turn a message from the server into an app event, if it is one we use.
 pub(crate) fn event_from(lang: &str, msg: &Value) -> Option<Event> {
     if msg.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics") {
@@ -749,6 +878,9 @@ pub(crate) fn event_from(lang: &str, msg: &Value) -> Option<Event> {
             path: path.to_string_lossy().into_owned(),
             diags,
         });
+    }
+    if msg.get("method").and_then(Value::as_str) == Some("$/progress") {
+        return parse_progress(lang, msg.get("params")?);
     }
     // An answer to one of our requests (a server's own requests carry a `method` and are ignored).
     if msg.get("method").is_some() {
@@ -767,6 +899,126 @@ pub(crate) fn event_from(lang: &str, msg: &Value) -> Option<Event> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn a_text_change_becomes_one_small_range() {
+        assert_eq!(single_change("abc", "abc"), None);
+        // Typing in the middle of a line.
+        assert_eq!(
+            single_change("fn a() {}\n", "fn ab() {}\n"),
+            Some((0, 4, 0, 4, "b".into()))
+        );
+        // Deleting a line: the shared "t" of "two" and "three" stays, which is still exactly one range.
+        assert_eq!(
+            single_change("one\ntwo\nthree\n", "one\nthree\n"),
+            Some((1, 1, 2, 1, String::new()))
+        );
+        // Positions count UTF-16 units: an astral character is two.
+        assert_eq!(
+            single_change("\u{1F600}x", "\u{1F600}yx"),
+            Some((0, 2, 0, 2, "y".into()))
+        );
+        // Whole replacement, and appending at the end of the text.
+        assert_eq!(single_change("a", "b"), Some((0, 0, 0, 1, "b".into())));
+        assert_eq!(single_change("a\n", "a\nb"), Some((1, 0, 1, 0, "b".into())));
+        // Applying the change gives back the new text.
+        let (old, new) = ("let x = 1;\nlet y = 2;\n", "let x = 10;\nlet z = 2;\n");
+        let c = single_change(old, new).unwrap();
+        let edit = TextEdit {
+            start: (c.0, c.1),
+            end: (c.2, c.3),
+            new_text: c.4,
+        };
+        assert_eq!(apply_edits(old, &[edit]).unwrap(), new);
+    }
+
+    #[test]
+    fn incremental_sync_is_used_only_when_the_server_asks_for_it() {
+        assert!(wants_incremental(
+            &json!({"capabilities": {"textDocumentSync": 2}})
+        ));
+        assert!(wants_incremental(
+            &json!({"capabilities": {"textDocumentSync": {"change": 2, "openClose": true}}})
+        ));
+        assert!(!wants_incremental(
+            &json!({"capabilities": {"textDocumentSync": 1}})
+        ));
+        assert!(!wants_incremental(
+            &json!({"capabilities": {"textDocumentSync": {"change": 1}}})
+        ));
+        assert!(!wants_incremental(&json!({})));
+    }
+
+    #[test]
+    fn completions_keep_the_servers_ranking_and_carry_their_import_edits() {
+        let result = json!({"isIncomplete": false, "items": [
+            {"label": "zzz", "sortText": "2"},
+            {"label": "List", "sortText": "0", "detail": "java.util.List",
+             "additionalTextEdits": [{"range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 0}}, "newText": "import java.util.List;\n"}]},
+            {"label": "aaa", "sortText": "1"}]});
+        let c = parse_completions(&result);
+        assert_eq!(
+            c.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
+            ["List", "aaa", "zzz"]
+        );
+        assert_eq!(c[0].extra.len(), 1);
+        assert_eq!(c[0].extra[0].start, (2, 0));
+        assert_eq!(c[0].extra[0].new_text, "import java.util.List;\n");
+        assert!(c[1].extra.is_empty());
+        // Too many extra edits from one suggestion: the suggestion stays, the edits are dropped.
+        let many: Vec<Value> = (0..40)
+            .map(|i| json!({"range": {"start": {"line": i, "character": 0}, "end": {"line": i, "character": 0}}, "newText": "x"}))
+            .collect();
+        let c = parse_completions(&json!([{"label": "a", "additionalTextEdits": many}]));
+        assert!(c[0].extra.is_empty());
+    }
+
+    #[test]
+    fn progress_messages_become_steps_and_hostile_ones_are_ignored() {
+        use crate::ProgressStep::{Begin, End, Report};
+        let begin = json!({"method": "$/progress", "params": {"token": "t1", "value": {"kind": "begin", "title": "Importing Maven project", "percentage": 0}}});
+        let Some(Event::Progress { token, step, .. }) = event_from("java", &begin) else {
+            panic!("a begin");
+        };
+        assert_eq!(token, "t1");
+        assert_eq!(
+            step,
+            Begin {
+                title: "Importing Maven project".into(),
+                message: None,
+                percentage: Some(0)
+            }
+        );
+        let report = json!({"method": "$/progress", "params": {"token": 7, "value": {"kind": "report", "message": "a\u{1b}[31mb", "percentage": 4000}}});
+        let Some(Event::Progress { token, step, .. }) = event_from("java", &report) else {
+            panic!("a report");
+        };
+        assert_eq!(token, "7");
+        assert_eq!(
+            step,
+            Report {
+                message: Some("a[31mb".into()),
+                percentage: Some(100)
+            }
+        );
+        let end =
+            json!({"method": "$/progress", "params": {"token": "t1", "value": {"kind": "end"}}});
+        assert!(matches!(
+            event_from("java", &end),
+            Some(Event::Progress {
+                step: End { .. },
+                ..
+            })
+        ));
+        for bad in [
+            json!({"method": "$/progress", "params": {"token": [1], "value": {"kind": "end"}}}),
+            json!({"method": "$/progress", "params": {"token": "x", "value": {"kind": "weird"}}}),
+            json!({"method": "$/progress", "params": {"token": "x"}}),
+            json!({"method": "$/progress"}),
+        ] {
+            assert_eq!(event_from("java", &bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn signature_help_names_the_active_parameter() {

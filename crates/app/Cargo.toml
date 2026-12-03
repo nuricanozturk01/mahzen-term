@@ -44,3 +44,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 [dev-dependencies]
 wat = "1"
 tempfile = "3"
+
+[build-dependencies]
+# Windows only at run time (see build.rs): puts the icon into mahzenterm.exe.
+winresource = "0.1"

@@ -65,6 +65,8 @@ pub struct Buffer {
     desired_col: Option<usize>,
     /// Where the last typed character or deletion ended, to join consecutive ones into one undo step.
     last_end: Option<usize>,
+    /// Counts every change of the text (typing, undo, redo ...), so caches can tell when they are out of date.
+    version: u64,
 }
 
 fn is_word(c: char) -> bool {
@@ -91,6 +93,7 @@ impl Buffer {
             saved_top: None,
             desired_col: None,
             last_end: None,
+            version: 0,
         }
     }
 
@@ -106,6 +109,11 @@ impl Buffer {
     }
 
     // ---- reading ----
+
+    /// Changes with every change of the text.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
 
     pub fn text(&self) -> String {
         self.rope.to_string()
@@ -376,6 +384,7 @@ impl Buffer {
 
     /// Apply one edit to the rope and return it.
     fn apply_raw(&mut self, e: &Edit) {
+        self.version = self.version.wrapping_add(1);
         let removed = e.removed.chars().count();
         if removed > 0 {
             self.rope.remove(e.at..e.at + removed);

@@ -1,0 +1,66 @@
+# Keys that operating systems or input methods take before an application sees them.
+# `keys` use the app's chord syntax. A default shortcut matching one of these must be listed in `[[allowed]]` with a reason,
+# otherwise `reserved::tests` fails. Facts here come from the desktops' default settings; unverified ones say so.
+
+[[reserved]]
+owner = "Linux Mint / Cinnamon"
+keys = ["Ctrl+Alt+Left", "Ctrl+Alt+Right", "Ctrl+Alt+Up", "Ctrl+Alt+Down",
+        "Ctrl+Alt+Shift+Left", "Ctrl+Alt+Shift+Right", "Ctrl+Alt+Shift+Up", "Ctrl+Alt+Shift+Down",
+        "Ctrl+Alt+T", "Ctrl+Alt+L", "Ctrl+Alt+Delete", "Ctrl+Alt+Escape", "Ctrl+Alt+Backspace", "Alt+Tab", "Alt+F4", "Alt+Space"]
+
+[[reserved]]
+owner = "GNOME"
+keys = ["Ctrl+Alt+Up", "Ctrl+Alt+Down", "Ctrl+Alt+Shift+Up", "Ctrl+Alt+Shift+Down", "Ctrl+Alt+Shift+Left", "Ctrl+Alt+Shift+Right",
+        "Ctrl+Alt+Tab", "Alt+F2", "Alt+Tab", "Alt+Escape"]
+
+[[reserved]]
+owner = "KDE Plasma"
+keys = ["Ctrl+F1", "Ctrl+F2", "Ctrl+F3", "Ctrl+F4", "Ctrl+F5", "Ctrl+F6", "Ctrl+F7", "Ctrl+F8", "Ctrl+Alt+D", "Ctrl+Alt+Escape", "Alt+F3"]
+
+[[reserved]]
+owner = "IBus / Linux input methods"
+keys = ["Ctrl+Shift+U", "Ctrl+Shift+E", "Ctrl+Period", "Ctrl+Semicolon"]
+
+[[reserved]]
+owner = "macOS (Mission Control, input sources, Spaces)"
+keys = ["Ctrl+Space", "Ctrl+Left", "Ctrl+Right", "Ctrl+Up", "Ctrl+Down", "Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5",
+        "Ctrl+6", "Ctrl+7", "Ctrl+8", "Ctrl+9", "F11"]
+
+[[reserved]]
+owner = "Windows"
+keys = ["Ctrl+Alt+Delete", "Ctrl+Shift+Escape", "Alt+Tab", "Alt+F4", "Alt+Space", "Alt+Escape"]
+
+# Known conflicts that are accepted for now. Each needs a reason and the way out for the affected users.
+[[allowed]]
+key = "Ctrl+Alt+Left"
+reason = "pane focus; Cinnamon/GNOME take it. Alternative that no desktop takes: Alt+Shift+Arrows (also Ctrl+Alt+PageUp/PageDown, Ctrl+Alt+1..9)."
+[[allowed]]
+key = "Ctrl+Alt+Right"
+reason = "pane focus; Cinnamon takes it. Alternative: Alt+Shift+Right (also Ctrl+Alt+PageUp/PageDown, Ctrl+Alt+1..9)."
+[[allowed]]
+key = "Ctrl+Alt+Up"
+reason = "pane focus; Cinnamon/GNOME take it. Use Ctrl+Alt+PageUp/PageDown or Ctrl+Alt+1..9."
+[[allowed]]
+key = "Ctrl+Alt+Down"
+reason = "pane focus; Cinnamon/GNOME take it. Use Ctrl+Alt+PageUp/PageDown or Ctrl+Alt+1..9."
+[[allowed]]
+key = "Ctrl+Alt+Shift+Left"
+reason = "pane resize; Cinnamon/GNOME take it. Alternative: Ctrl+Alt+Shift+H/J/K/L (left/down/up/right), or drag the divider."
+[[allowed]]
+key = "Ctrl+Alt+Shift+Right"
+reason = "pane resize; Cinnamon/GNOME take it. Alternative: Ctrl+Alt+Shift+H/J/K/L (left/down/up/right), or drag the divider."
+[[allowed]]
+key = "Ctrl+Alt+Shift+Up"
+reason = "pane resize; Cinnamon/GNOME take it. Alternative: Ctrl+Alt+Shift+H/J/K/L (left/down/up/right), or drag the divider."
+[[allowed]]
+key = "Ctrl+Alt+Shift+Down"
+reason = "pane resize; Cinnamon/GNOME take it. Alternative: Ctrl+Alt+Shift+H/J/K/L (left/down/up/right), or drag the divider."
+[[allowed]]
+key = "Ctrl+Alt+D"
+reason = "move pane to its own window; KDE takes it. Alternative: Ctrl+Alt+Shift+D."
+[[allowed]]
+key = "Ctrl+Shift+E"
+reason = "split down; the IBus emoji picker takes it where IBus is active. Alternative: Ctrl+Alt+Shift+E."
+[[allowed]]
+key = "F11"
+reason = "full screen; macOS 'Show Desktop' takes it unless the shortcut is turned off. Alternative: Ctrl+Alt+Shift+F."

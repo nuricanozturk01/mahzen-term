@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
-use mahzenterm_core::workspace::Window;
+use mahzenterm_core::workspace::{Window, Workspaces};
 use serde::{Deserialize, Serialize};
 
 /// State file schema version.
@@ -36,6 +36,8 @@ pub struct State {
     pub project: Option<String>,
     /// Tabs and splits, with each pane's last known directory.
     pub window: Option<Window>,
+    /// The other workspaces (the shown one is `window`). Absent with a single workspace, so older builds still read the file.
+    pub workspaces: Option<Workspaces>,
     /// AI usage card: shown or hidden, and where the user dragged it (window pixels).
     pub usage_visible: Option<bool>,
     pub usage_pos: Option<[f32; 2]>,
@@ -119,7 +121,12 @@ pub fn load(path: &Path) -> (State, Option<String>) {
             }
             let mut problem = None;
             if let Some(w) = &s.window {
-                if let Err(why) = w.validate() {
+                let checked = if s.workspaces.is_some() {
+                    w.validate_structure()
+                } else {
+                    w.validate()
+                };
+                if let Err(why) = checked {
                     problem = Some(format!(
                         "{}: saved layout ignored ({why}); starting with a single tab",
                         path.display()
@@ -253,6 +260,7 @@ mod tests {
             recent_projects: vec!["/work/app".into()],
             project: Some("/work/app".into()),
             window: Some(w),
+            workspaces: None,
             usage_visible: Some(true),
             usage_pos: Some([120.0, 80.0]),
             usage_scale: Some(1.4),
@@ -280,6 +288,30 @@ mod tests {
             !path.with_extension("toml.tmp").exists(),
             "temp file is renamed away"
         );
+    }
+
+    #[test]
+    fn workspaces_round_trip_through_the_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.toml");
+        let mut shown = Window::new();
+        let mut ws = Workspaces::new();
+        shown.new_tab(PaneKind::terminal());
+        ws.create(&mut shown, Some("api"));
+        ws.create(&mut shown, None);
+        let s = State {
+            version: VERSION,
+            window: Some(shown.clone()),
+            workspaces: Some(ws.clone()),
+            ..State::default()
+        };
+        let mut writer = Writer::spawn(path.clone());
+        writer.save(s.to_text().expect("workspaces serialize to TOML"));
+        writer.flush();
+        let (back, problem) = load(&path);
+        assert_eq!(problem, None);
+        assert_eq!(back, s);
+        assert!(back.workspaces.unwrap().validate(&shown).is_ok());
     }
 
     #[test]

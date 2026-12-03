@@ -34,7 +34,7 @@ const DEFAULT_CELL: (u32, u32) = (8, 17);
 /// The Kitty image id of the page.
 const IMAGE_ID: u32 = 4242;
 /// Longest the pane goes without drawing a newer frame.
-const FRAME_GAP: Duration = Duration::from_millis(55);
+const FRAME_GAP: Duration = Duration::from_millis(33);
 
 enum Msg {
     Cdp(Value),
@@ -189,6 +189,9 @@ struct Tab {
     url: String,
     loading: bool,
     frame: Option<String>,
+    /// The id Chrome gave the last frame. It is acknowledged only once the frame is drawn, so Chrome makes pictures
+    /// no faster than they are shown (every frame costs it a PNG encode and costs us a base64 parse).
+    unacked: Option<i64>,
 }
 
 impl Tab {
@@ -201,6 +204,7 @@ impl Tab {
             url: String::new(),
             loading: false,
             frame: None,
+            unacked: None,
         }
     }
 }
@@ -289,6 +293,26 @@ impl App {
         self.cdp.send(method, params, Some(session))
     }
 
+    /// Tell Chrome a frame was taken care of, so it may send the next one.
+    fn ack_frame(&self, session: &str, ack: Option<i64>) {
+        if let Some(ack) = ack {
+            self.page_in(
+                session,
+                "Page.screencastFrameAck",
+                json!({"sessionId": ack}),
+            );
+        }
+    }
+
+    /// The shown tab's picture was drawn (or could not be): Chrome may make the next one.
+    fn ack_drawn_frame(&mut self) {
+        let Some(t) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let (session, ack) = (t.session.clone(), t.unacked.take());
+        self.ack_frame(&session, ack);
+    }
+
     fn set_note(&mut self, text: impl Into<String>) {
         self.note = Some((text.into(), Instant::now()));
         self.status_dirty = true;
@@ -316,11 +340,15 @@ impl App {
         );
     }
 
-    fn start_screencast(&self) {
+    fn start_screencast(&mut self) {
+        // A new screencast numbers its frames afresh: an id from the old one must not be acknowledged.
+        for t in &mut self.tabs {
+            t.unacked = None;
+        }
         let (w, h) = self.view();
         self.page(
             "Page.startScreencast",
-            json!({"format": "png", "maxWidth": w, "maxHeight": h, "everyNthFrame": 1}),
+            json!({"format": "png", "maxWidth": w, "maxHeight": h, "everyNthFrame": 2}),
         );
     }
 
@@ -516,16 +544,18 @@ impl App {
         let tab = self.index_of_session(session);
         match method {
             "Page.screencastFrame" => {
-                if let Some(ack) = p.get("sessionId").and_then(Value::as_i64) {
-                    self.page_in(
-                        session,
-                        "Page.screencastFrameAck",
-                        json!({"sessionId": ack}),
-                    );
-                }
-                if let (Some(i), Some(data)) = (tab, p.get("data").and_then(Value::as_str)) {
-                    self.tabs[i].frame = Some(data.to_owned());
-                    self.frame_dirty |= i == self.active;
+                let ack = p.get("sessionId").and_then(Value::as_i64);
+                match (tab, p.get("data").and_then(Value::as_str)) {
+                    (Some(i), Some(data)) if i == self.active => {
+                        self.tabs[i].frame = Some(data.to_owned());
+                        self.tabs[i].unacked = ack;
+                        self.frame_dirty = true;
+                    }
+                    (Some(i), Some(data)) => {
+                        self.tabs[i].frame = Some(data.to_owned());
+                        self.ack_frame(session, ack);
+                    }
+                    _ => self.ack_frame(session, ack),
                 }
             }
             "Target.targetInfoChanged" => {
@@ -981,7 +1011,8 @@ impl App {
         };
         let _ = write!(out, "\x1b[1;1H\x1b[7m{status}\x1b[0m");
         // Page.
-        if force || self.frame_dirty {
+        // A status redraw does not carry a new picture along unless the pace allows one.
+        if force || (self.frame_dirty && self.last_draw.elapsed() >= FRAME_GAP) {
             if let Some(png) = self
                 .tab()
                 .frame
@@ -993,6 +1024,7 @@ impl App {
             }
             self.frame_dirty = false;
             self.last_draw = Instant::now();
+            self.ack_drawn_frame();
         }
         // Bottom line: a question, the address being typed, a note, the address (with several tabs), or the hints.
         let line = if let Some(Question::Download { name, url }) = &self.question {

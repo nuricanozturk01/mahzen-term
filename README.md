@@ -53,7 +53,7 @@ for itself and everything it starts, so tools installed with Homebrew are found.
 
 ## Keyboard shortcuts
 
-Every action is in the command palette (`Ctrl+Shift+P`) and every shortcut can be rebound (`Ctrl+K Ctrl+S`, or `[[keys]]` in `config.toml`).
+Every action is in the command palette (`Ctrl+Shift+P`) and every shortcut can be rebound. **`Ctrl+K Ctrl+S` opens the shortcut window**: it lists every command with its keys, type to filter, `Enter` then press the new keys (it warns when another command has them or when a desktop such as Cinnamon, GNOME, KDE or macOS takes them first), `Backspace` removes, `Delete` restores the default. Changes go to `[[keys]]` in `config.toml` and apply at once.
 
 **Key names.** `Ctrl` = Control (⌃ on a Mac), `Alt` = Alt (⌥ **Option** on a Mac), `Shift` = ⇧, `Cmd` = ⌘ (the Windows key on Windows, Super on Linux).
 `Ctrl+Alt+K` means hold Control and Option, press K. Shortcuts that act on the whole app use `Ctrl`/`Alt` combinations so ordinary typing and
@@ -67,18 +67,38 @@ terminal programs keep every `Cmd`, letter and arrow key.
 | `Ctrl+Shift+Q` | Close tab (only when there are several) |
 | `Ctrl+PageDown` / `Ctrl+PageUp` | Next / previous tab |
 | `Alt+1` … `Alt+9` | Go to tab 1 … 9 |
-| `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split right / split down |
+| `Ctrl+Shift+D` / `Ctrl+Shift+E` (or `Ctrl+Alt+Shift+E`) | Split right / split down (IBus takes `Ctrl+Shift+E` where it is active) |
 | `Ctrl+Shift+W` | Close pane |
 | `Ctrl+Shift+Enter` | Zoom the pane (toggle) |
-| `Ctrl+Alt+Arrows` | Focus the pane left / right / up / down |
+| `Ctrl+Alt+Arrows` or `Alt+Shift+Arrows` | Focus the pane left / right / up / down (the second form works where the desktop takes `Ctrl+Alt+Arrows`: Linux Mint, GNOME) |
 | `Ctrl+Alt+PageDown` / `Ctrl+Alt+PageUp` | Next / previous pane |
 | `Ctrl+Alt+1` … `Ctrl+Alt+9` | Go to pane 1 … 9 |
-| `Ctrl+Alt+Shift+Arrows` | Move the border of the pane |
+| `Ctrl+Alt+Shift+Arrows` or `Ctrl+Alt+Shift+H/J/K/L` | Move the border of the pane (left / down / up / right) |
 | `Ctrl+Alt+Shift+S` | Swap the pane with the next one |
-| `Ctrl+Alt+D` | Move the pane to its own window |
-| `F11` | Full screen (toggle) |
+| `Ctrl+Alt+D` or `Ctrl+Alt+Shift+D` | Move the pane to its own window (KDE takes the first) |
+| `F11` or `Ctrl+Alt+Shift+F` | Full screen (toggle; macOS takes `F11`) |
 
 Mouse: click a pane to focus it, drag a divider to resize, click a tab to switch. The pane header has zoom and close buttons.
+
+### Workspaces
+
+A workspace is a named group of tabs, like a virtual desktop inside the app. The others keep running in the background (shells, builds,
+editors). With more than one, a chip at the left of the tab bar names the shown one (click: next). Rule of thumb: **`Alt` = tabs,
+`Ctrl+Alt` = panes, `Ctrl+Shift` = workspaces**; adding `Alt` to a workspace key sends the active tab along.
+
+| Keys | Action |
+|---|---|
+| `Ctrl+Shift+N` | New workspace |
+| `Ctrl+Shift+0` | Pick from a list (workspaces with their tabs; `Enter` goes there, `Ctrl+Enter` sends the active tab there) |
+| `Ctrl+Shift+1` … `Ctrl+Shift+9` | Go to workspace 1 … 9 |
+| `Ctrl+Shift+PageDown` / `Ctrl+Shift+PageUp` | Next / previous workspace |
+| `Ctrl+Alt+Shift+1` … `Ctrl+Alt+Shift+9` | Move the active tab to workspace N (stay here) |
+| `Ctrl+Alt+Shift+PageDown` / `Ctrl+Alt+Shift+PageUp` | Move the active tab to the next / previous workspace and go there |
+| `Ctrl+Alt+Shift+W` | Move the shown workspace into a window of its own, for another screen (the window you pressed it in shows another workspace; a workspace is never in two windows; closing the new window keeps the workspace) |
+| palette: *Workspace: Close* | Close the shown workspace (asks about unsaved files) |
+| palette: *Workspace: Name After the Open Project* | A workspace called by its number takes the project's name by itself when a project opens |
+
+Saved with the layout (the window placement of a workspace is not saved: after a restart every workspace is in the main window). Next/previous skip a workspace that another window shows, and going to one that another window shows brings that window forward. `Ctrl+Alt+Shift+N` moves the active tab to workspace N; when it is the only tab of its workspace it stays and you go there instead. A single pane can also get a window of its own, a terminal or an editor (`Ctrl+Alt+D`, or `Ctrl+Alt+Shift+D`). Close that window and the pane comes back as a tab, unsaved text included.
 
 ### Terminal
 
@@ -114,8 +134,8 @@ Mouse: click a pane to focus it, drag a divider to resize, click a tab to switch
 | `Ctrl+Alt+Shift+B` | Text browser |
 
 Inside the panels: **explorer** (focused) arrows move, Right/Left open/close, `Enter` open (a file opens in the editor; `Ctrl+Enter` beside), `Backspace`
-parent folder, `.` hidden files, `r` refresh, `/` search, `n`/`N` new file/folder, `F2` rename, `Delete` trash, `t`/`s` terminal in a new tab / split,
-`q` close. **Git:** `Space` stage, `a` all, `u` unstage all, `c` commit, `b` branches, `d` diff, `g` log, `x` discard, `p` push, `l` pull, `r` refresh.
+parent folder, `.` hidden files, `r` refresh, `/` search, `n`/`N` new file/folder, `F2` rename, `Delete` trash, `t`/`s` terminal in a new tab / split, `y`/`Y` copy the full / relative path,
+`q` close; `Esc` or `Tab` goes back to the editor or terminal you were in. The explorer follows the file of the focused editor by itself. **Git:** `Space` stage, `a` all, `u` unstage all, `c` commit, `b` branches, `d` diff, `g` log, `x` discard, `p` push, `l` pull, `r` refresh.
 **Docker:** `s` start, `x` stop, `t` restart, `l`/`Enter` logs, `e` shell, `d` remove, `r` refresh. **Pickers** (go to file, projects, run, outline,
 uses): type to narrow, arrows, `Enter` opens, `Esc` closes.
 
@@ -216,6 +236,10 @@ text browser there (the real browser works on Linux and macOS). Video and PDF ne
 
 All keys and commands in one table: [docs/keybindings.md](docs/keybindings.md) · changing them: [docs/shortcuts.md](docs/shortcuts.md).
 
+## Motion
+
+Short, purposeful effects, 180 ms or less: a soft fade-in with one light sweeping across the top edge at start, a quick fade when you switch tab or workspace, the accent line of the chosen tab growing from its middle, and lists (command palette, file finder) rising a few pixels as they open. Frames are requested only while an effect runs, so an idle window draws nothing. `appearance.reduced_motion = true` turns every effect off.
+
 ## Configure
 
 Your settings live in `~/.config/mahzenterm/config.toml` (`%APPDATA%\mahzenterm` on Windows, `~/Library/Application Support/mahzenterm` on macOS).
@@ -224,18 +248,23 @@ Changes apply as you save; a broken edit keeps the last good settings and shows 
 
 ```toml
 [statusbar]
-right = ["kube", "profile", "cpu", "memory", "clock", "theme"]
+right = ["kube", "profile", "cpu", "memory", "app", "clock", "theme"]   # "app": MahzenTerm and everything it started (Chrome, servers, shells): memory and CPU
 
 [widgets.news]
 kind = "text"
 text = "Deploy window opens at 18:00  ·  "
 marquee = true
 
+[appearance]
+reduced_motion = false           # true: no animation at all
+
 [modules.lsp]
 auto = true                      # use the usual language server of a language when it is installed
 [modules.lsp.servers.python]     # or name your own
 command = "pylsp"
 ```
+
+**Add a language** with one file in `<config>/languages/` (extensions, language server, install line): see [language packs](docs/modules/lsp.md).
 
 Docs: [projects and Run](docs/modules/projects.md) · [editor](docs/modules/editor.md) · [language servers](docs/modules/lsp.md) ·
 [browser](docs/modules/browser.md) · [explorer and `tf`](docs/modules/explorer.md) · [widgets](docs/widgets.md) · [graphics](docs/graphics.md) ·

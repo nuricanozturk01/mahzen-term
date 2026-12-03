@@ -31,6 +31,8 @@ pub enum WidgetKind {
     Problem,
     Cpu,
     Memory,
+    /// Memory and CPU of MahzenTerm itself with everything it started (Chrome, language servers, shells).
+    App,
     Load,
     Uptime,
     Clock,
@@ -66,6 +68,7 @@ impl WidgetKind {
             "problem" => Self::Problem,
             "cpu" => Self::Cpu,
             "memory" => Self::Memory,
+            "app" => Self::App,
             "load" => Self::Load,
             "uptime" => Self::Uptime,
             "clock" => Self::Clock,

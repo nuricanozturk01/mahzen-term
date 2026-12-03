@@ -92,6 +92,41 @@ pub fn theme_command_id(theme_id: &str) -> String {
 
 /// Registry with every built-in command and its default shortcuts, plus one command per theme.
 pub fn builtin_registry(themes: &Themes) -> Registry {
+    builtin_registry_for(themes, mahzenterm_platform::is_macos())
+}
+
+/// Command key (Cmd) shortcuts added on macOS next to the Control/Option ones. Programs in the terminal never see
+/// Cmd chords, so these cannot take a key away from them; the Control/Option keys keep working.
+const MAC_KEYS: &[(&str, &str)] = &[
+    ("edit.copy", "Cmd+C"),
+    ("edit.paste", "Cmd+V"),
+    ("tab.new", "Cmd+T"),
+    ("tab.close", "Cmd+Shift+W"),
+    ("pane.close", "Cmd+W"),
+    ("pane.split_right", "Cmd+D"),
+    ("pane.split_down", "Cmd+Shift+D"),
+    ("palette.open", "Cmd+Shift+P"),
+    ("search.open", "Cmd+F"),
+    ("view.font_larger", "Cmd+="),
+    ("view.font_smaller", "Cmd+-"),
+    ("view.font_reset", "Cmd+0"),
+    ("app.quit", "Cmd+Q"),
+    ("explorer.toggle", "Cmd+B"),
+    ("workspace.new", "Cmd+Shift+N"),
+    ("workspace.overview", "Cmd+Shift+0"),
+    ("tab.next", "Cmd+Shift+Right"),
+    ("tab.prev", "Cmd+Shift+Left"),
+];
+
+fn mac_key(command: &str) -> Option<&'static str> {
+    MAC_KEYS
+        .iter()
+        .find(|(id, _)| *id == command)
+        .map(|(_, k)| *k)
+}
+
+/// The registry with or without the macOS Cmd shortcuts (the choice is a parameter so tests cover both).
+pub fn builtin_registry_for(themes: &Themes, mac: bool) -> Registry {
     use id::*;
     let mut r = Registry::new();
     let specs = [
@@ -106,9 +141,13 @@ pub fn builtin_registry(themes: &Themes) -> Registry {
             .key("Ctrl+PageUp")
             .when("tabs.multiple"),
         CommandSpec::new(PANE_SPLIT_RIGHT, "Split Right", "Pane").key("Ctrl+Shift+D"),
-        CommandSpec::new(PANE_SPLIT_DOWN, "Split Down", "Pane").key("Ctrl+Shift+E"),
+        CommandSpec::new(PANE_SPLIT_DOWN, "Split Down", "Pane")
+            .key("Ctrl+Shift+E")
+            .key("Ctrl+Alt+Shift+E"),
         CommandSpec::new(PANE_CLOSE, "Close Pane", "Pane").key("Ctrl+Shift+W"),
-        CommandSpec::new(PANE_DETACH, "Move Pane to a New Window", "Pane").key("Ctrl+Alt+D"),
+        CommandSpec::new(PANE_DETACH, "Move Pane to a New Window", "Pane")
+            .key("Ctrl+Alt+D")
+            .key("Ctrl+Alt+Shift+D"),
         CommandSpec::new(PANE_ZOOM, "Toggle Pane Zoom", "Pane")
             .key("Ctrl+Shift+Enter")
             .when("panes.multiple || pane.zoomed"),
@@ -120,27 +159,35 @@ pub fn builtin_registry(themes: &Themes) -> Registry {
             .when("panes.multiple"),
         CommandSpec::new(PANE_FOCUS_LEFT, "Focus Pane Left", "Pane")
             .key("Ctrl+Alt+Left")
+            .key("Alt+Shift+Left")
             .when("panes.multiple"),
         CommandSpec::new(PANE_FOCUS_RIGHT, "Focus Pane Right", "Pane")
             .key("Ctrl+Alt+Right")
+            .key("Alt+Shift+Right")
             .when("panes.multiple"),
         CommandSpec::new(PANE_FOCUS_UP, "Focus Pane Up", "Pane")
             .key("Ctrl+Alt+Up")
+            .key("Alt+Shift+Up")
             .when("panes.multiple"),
         CommandSpec::new(PANE_FOCUS_DOWN, "Focus Pane Down", "Pane")
             .key("Ctrl+Alt+Down")
+            .key("Alt+Shift+Down")
             .when("panes.multiple"),
         CommandSpec::new(PANE_GROW_LEFT, "Resize Pane Left", "Pane")
             .key("Ctrl+Alt+Shift+Left")
+            .key("Ctrl+Alt+Shift+H")
             .when("panes.multiple"),
         CommandSpec::new(PANE_GROW_RIGHT, "Resize Pane Right", "Pane")
             .key("Ctrl+Alt+Shift+Right")
+            .key("Ctrl+Alt+Shift+L")
             .when("panes.multiple"),
         CommandSpec::new(PANE_GROW_UP, "Resize Pane Up", "Pane")
             .key("Ctrl+Alt+Shift+Up")
+            .key("Ctrl+Alt+Shift+K")
             .when("panes.multiple"),
         CommandSpec::new(PANE_GROW_DOWN, "Resize Pane Down", "Pane")
             .key("Ctrl+Alt+Shift+Down")
+            .key("Ctrl+Alt+Shift+J")
             .when("panes.multiple"),
         CommandSpec::new(PANE_SWAP_NEXT, "Swap Pane With Next", "Pane")
             .key("Ctrl+Alt+Shift+S")
@@ -171,7 +218,9 @@ pub fn builtin_registry(themes: &Themes) -> Registry {
         CommandSpec::new(FONT_SMALLER, "Decrease Font Size", "View").key("Ctrl+-"),
         CommandSpec::new(FONT_RESET, "Reset Font Size", "View").key("Ctrl+0"),
         CommandSpec::new(APP_QUIT, "Quit MahzenTerm", "Application"),
-        CommandSpec::new(WINDOW_FULLSCREEN, "Toggle Full Screen", "Window").key("F11"),
+        CommandSpec::new(WINDOW_FULLSCREEN, "Toggle Full Screen", "Window")
+            .key("F11")
+            .key("Ctrl+Alt+Shift+F"),
         CommandSpec::new(WINDOW_MAXIMIZE, "Toggle Maximize", "Window"),
         CommandSpec::new(EDIT_COPY, "Copy Selection", "Edit").key("Ctrl+Shift+C"),
         CommandSpec::new(EDIT_PASTE, "Paste", "Edit").key("Ctrl+Shift+V"),
@@ -181,22 +230,27 @@ pub fn builtin_registry(themes: &Themes) -> Registry {
             tracing::error!(error = %e, "invalid module");
             continue;
         }
-        for spec in module.commands() {
+        for mut spec in module.commands() {
+            add_mac_keys(&mut spec, mac);
             if let Err(e) = r.register(spec) {
                 tracing::error!(error = %e, "invalid module command");
             }
         }
     }
-    for spec in specs {
+    for mut spec in specs {
+        add_mac_keys(&mut spec, mac);
         // Built-in specs are static; a failure here is a programming error caught by the unit tests.
         if let Err(e) = r.register(spec) {
             tracing::error!(error = %e, "invalid built-in command");
         }
     }
     for n in 1..=9usize {
-        let spec = CommandSpec::new(&id::tab_goto(n), &format!("Go To Tab {n}"), "Tab")
+        let mut spec = CommandSpec::new(&id::tab_goto(n), &format!("Go To Tab {n}"), "Tab")
             .key(&format!("Alt+{n}"))
             .when(&format!("tabs.count_ge_{n}"));
+        if mac {
+            spec = spec.key(&format!("Cmd+{n}"));
+        }
         if let Err(e) = r.register(spec) {
             tracing::error!(error = %e, "invalid built-in command");
         }
@@ -205,6 +259,12 @@ pub fn builtin_registry(themes: &Themes) -> Registry {
         let spec = CommandSpec::new(&id::pane_goto(n), &format!("Go To Pane {n}"), "Pane")
             .key(&format!("Ctrl+Alt+{n}"))
             .when(&format!("panes.count_ge_{n}"));
+        if let Err(e) = r.register(spec) {
+            tracing::error!(error = %e, "invalid built-in command");
+        }
+    }
+    for mut spec in workspace_commands() {
+        add_mac_keys(&mut spec, mac);
         if let Err(e) = r.register(spec) {
             tracing::error!(error = %e, "invalid built-in command");
         }
@@ -220,6 +280,81 @@ pub fn builtin_registry(themes: &Themes) -> Registry {
         }
     }
     r
+}
+
+fn add_mac_keys(spec: &mut CommandSpec, mac: bool) {
+    if let Some(k) = mac.then(|| mac_key(&spec.id)).flatten() {
+        spec.default_keys.push(k.to_owned());
+    }
+}
+
+/// Workspace commands. Keys: `Ctrl+Shift` is the workspace family (`Alt` is tabs, `Ctrl+Alt` is panes), and adding
+/// `Alt` sends the active tab along. None of these collide with a terminal program or a desktop shortcut.
+fn workspace_commands() -> Vec<CommandSpec> {
+    let mut v = vec![
+        CommandSpec::new("workspace.new", "Workspace: New", "Workspace").key("Ctrl+Shift+N"),
+        CommandSpec::new("workspace.next", "Workspace: Next", "Workspace")
+            .key("Ctrl+Shift+PageDown")
+            .when("workspaces.multiple"),
+        CommandSpec::new("workspace.prev", "Workspace: Previous", "Workspace")
+            .key("Ctrl+Shift+PageUp")
+            .when("workspaces.multiple"),
+        CommandSpec::new("workspace.close", "Workspace: Close", "Workspace")
+            .when("workspaces.multiple"),
+        CommandSpec::new(
+            "workspace.detach",
+            "Workspace: Move to a New Window (another screen)",
+            "Workspace",
+        )
+        .key("Ctrl+Alt+Shift+W")
+        .when("workspaces.multiple"),
+        CommandSpec::new(
+            "workspace.overview",
+            "Workspace: Pick from List",
+            "Workspace",
+        )
+        .key("Ctrl+Shift+0"),
+        CommandSpec::new(
+            "workspace.name_after_project",
+            "Workspace: Name After the Open Project",
+            "Workspace",
+        ),
+        CommandSpec::new(
+            "workspace.move_tab_next",
+            "Workspace: Move Tab to the Next Workspace",
+            "Workspace",
+        )
+        .key("Ctrl+Alt+Shift+PageDown")
+        .when("workspaces.multiple"),
+        CommandSpec::new(
+            "workspace.move_tab_prev",
+            "Workspace: Move Tab to the Previous Workspace",
+            "Workspace",
+        )
+        .key("Ctrl+Alt+Shift+PageUp")
+        .when("workspaces.multiple"),
+    ];
+    for n in 1..=9usize {
+        v.push(
+            CommandSpec::new(
+                &format!("workspace.goto_{n}"),
+                &format!("Workspace: Go To {n}"),
+                "Workspace",
+            )
+            .key(&format!("Ctrl+Shift+{n}"))
+            .when(&format!("workspaces.count_ge_{n}")),
+        );
+        v.push(
+            CommandSpec::new(
+                &format!("workspace.move_tab_{n}"),
+                &format!("Workspace: Move Tab to {n}"),
+                "Workspace",
+            )
+            .key(&format!("Ctrl+Alt+Shift+{n}"))
+            .when(&format!("workspaces.count_ge_{n}")),
+        );
+    }
+    v
 }
 
 /// Convert an Iced key press into a core chord. Returns `None` for pure modifier presses and unknown keys.
@@ -302,10 +437,51 @@ mod tests {
                 + 1
                 + 1
                 + 1
+                + 1
+                + 1
+                + 9
+                + 1
+                + 18
                 + themes.all().len()
         );
         let (_, issues) = Keymap::build(&r, &[]);
         assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn the_mac_registry_adds_cmd_keys_without_clashes_and_keeps_the_others() {
+        let themes = Themes::builtin();
+        let plain = builtin_registry_for(&themes, false);
+        let mac = builtin_registry_for(&themes, true);
+        assert_eq!(plain.len(), mac.len());
+        for (id, key) in MAC_KEYS {
+            assert!(
+                mac.get(id)
+                    .is_some_and(|s| s.default_keys.iter().any(|k| k == key)),
+                "{id} does not exist or did not get {key}"
+            );
+        }
+        let keys = |r: &Registry, id: &str| {
+            r.get(id)
+                .map(|s| s.default_keys.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(keys(&plain, "edit.copy"), ["Ctrl+Shift+C"]);
+        assert_eq!(keys(&mac, "edit.copy"), ["Ctrl+Shift+C", "Cmd+C"]);
+        assert!(keys(&mac, "tab.goto_3").contains(&"Cmd+3".to_owned()));
+        // No two commands share a key on either platform, and every added key parses.
+        let (_, issues) = Keymap::build(&mac, &[]);
+        assert!(issues.is_empty(), "{issues:?}");
+        for c in mac.iter().flat_map(|s| s.default_keys.iter()) {
+            assert!(mahzenterm_core::command::Sequence::parse(c).is_ok(), "{c}");
+        }
+        // Cmd chords reach the app: the key map resolves them.
+        let (km, _) = Keymap::build(&mac, &[]);
+        let chord = mahzenterm_core::command::Chord::parse("Cmd+T").unwrap();
+        assert_eq!(
+            km.resolve(&[chord], &|_| true),
+            Resolution::Matched("tab.new".into())
+        );
     }
 
     #[test]

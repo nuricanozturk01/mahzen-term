@@ -509,6 +509,49 @@ impl Explorer {
         self.scroll = self.scroll.min(max);
     }
 
+    /// Select `path` in the tree, opening the folders on the way (the editor's "show this file here").
+    /// False when the path is outside the root, hidden, or a search is showing instead of the tree.
+    pub fn select_path(&mut self, path: &Path, capacity: usize) -> bool {
+        if self.search.is_some() {
+            return false;
+        }
+        // The editor knows a file by its real path (`/private/var/...` on macOS), the tree by the path it was opened
+        // with (`/var/...`, a link): compare through the real path of the root too.
+        let mapped;
+        let path = if path.starts_with(&self.root) {
+            path
+        } else if let Some(rel) = std::fs::canonicalize(&self.root)
+            .ok()
+            .and_then(|real| path.strip_prefix(real).ok().map(Path::to_path_buf))
+        {
+            mapped = self.root.join(rel);
+            mapped.as_path()
+        } else {
+            return false;
+        };
+        if self.selected_row().is_some_and(|r| r.path == path) {
+            self.reveal(capacity);
+            return true;
+        }
+        let mut dir = path.parent();
+        let mut opened = false;
+        while let Some(d) = dir.filter(|d| *d != self.root && d.starts_with(&self.root)) {
+            opened |= self.expanded.insert(d.to_path_buf());
+            dir = d.parent();
+        }
+        if opened {
+            self.rebuild();
+        }
+        match self.rows.iter().position(|r| r.path == path) {
+            Some(i) => {
+                self.selected = i;
+                self.reveal(capacity);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn expand(&mut self, index: usize) {
         if let Some(r) = self.rows.get(index).filter(|r| r.is_dir && !r.expanded) {
             self.expanded.insert(r.path.clone());
@@ -597,6 +640,42 @@ impl Module for ExplorerModule {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn select_path_finds_a_file_named_by_its_real_path_when_the_root_is_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("real/src")).unwrap();
+        std::fs::write(d.path().join("real/src/a.rs"), "").unwrap();
+        std::os::unix::fs::symlink(d.path().join("real"), d.path().join("link")).unwrap();
+        let mut ex = Explorer::new(d.path().join("link"));
+        let real_file = std::fs::canonicalize(d.path().join("real/src/a.rs")).unwrap();
+        assert!(ex.select_path(&real_file, 10));
+        assert_eq!(
+            ex.selected_row().unwrap().path,
+            d.path().join("link/src/a.rs")
+        );
+    }
+
+    #[test]
+    fn select_path_opens_the_folders_on_the_way_and_selects_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("src/deep")).unwrap();
+        std::fs::write(d.path().join("src/deep/a.rs"), "").unwrap();
+        std::fs::write(d.path().join("z.txt"), "").unwrap();
+        let mut ex = Explorer::new(d.path().to_path_buf());
+        let target = d.path().join("src/deep/a.rs");
+        assert!(ex.select_path(&target, 10));
+        assert_eq!(ex.selected_row().unwrap().path, target);
+        assert_eq!(ex.selected_row().unwrap().depth, 2);
+        // Selecting what is selected changes nothing; a path outside the root or a missing file says no.
+        assert!(ex.select_path(&target, 10));
+        assert!(!ex.select_path(Path::new("/definitely/elsewhere/x.rs"), 10));
+        assert!(!ex.select_path(&d.path().join("src/nope.rs"), 10));
+        // While searching, the tree is not shown, so nothing is selected.
+        ex.search_start();
+        assert!(!ex.select_path(&d.path().join("z.txt"), 10));
+    }
+
     #[test]
     fn watched_dirs_are_the_root_and_open_folders() {
         let d = tempfile::tempdir().unwrap();

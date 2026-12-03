@@ -4,6 +4,7 @@ pub mod bars;
 pub mod bus;
 pub mod command;
 pub mod config;
+pub mod languages;
 pub mod module;
 pub mod proc;
 pub mod syntax;

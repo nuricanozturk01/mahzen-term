@@ -67,6 +67,11 @@ pub fn default_shell() -> String {
     )
 }
 
+/// True on macOS, where applications are used with the Command key.
+pub const fn is_macos() -> bool {
+    cfg!(target_os = "macos")
+}
+
 /// The user's home directory, if known.
 pub fn home_dir() -> Option<std::path::PathBuf> {
     let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
@@ -99,6 +104,84 @@ pub fn config_dir_with(env: impl Fn(&str) -> Option<String>) -> Option<std::path
 /// User configuration directory for the current machine.
 pub fn config_dir() -> Option<std::path::PathBuf> {
     config_dir_with(|k| std::env::var(k).ok())
+}
+
+/// Directory for disposable data (language-server workspaces, logs), reading variables through `env`.
+/// Linux/BSD: `$XDG_CACHE_HOME/mahzenterm` or `~/.cache/mahzenterm`; macOS: `~/Library/Caches/mahzenterm`;
+/// Windows: `%LOCALAPPDATA%\mahzenterm`.
+pub fn cache_dir_with(env: impl Fn(&str) -> Option<String>) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let nonempty = |k: &str| env(k).filter(|v| !v.is_empty());
+    let base = if cfg!(windows) {
+        PathBuf::from(nonempty("LOCALAPPDATA")?)
+    } else if cfg!(target_os = "macos") {
+        PathBuf::from(nonempty("HOME")?).join("Library/Caches")
+    } else if let Some(x) = nonempty("XDG_CACHE_HOME") {
+        PathBuf::from(x)
+    } else {
+        PathBuf::from(nonempty("HOME")?).join(".cache")
+    };
+    Some(base.join("mahzenterm"))
+}
+
+/// Cache directory for the current machine.
+pub fn cache_dir() -> Option<std::path::PathBuf> {
+    cache_dir_with(|k| std::env::var(k).ok())
+}
+
+/// Directory for data the program downloads and keeps (tools it installed for the user), reading variables through
+/// `env`. Linux/BSD: `$XDG_DATA_HOME/mahzenterm` or `~/.local/share/mahzenterm`; macOS: `~/Library/Application
+/// Support/mahzenterm`; Windows: `%LOCALAPPDATA%\mahzenterm`.
+pub fn data_dir_with(env: impl Fn(&str) -> Option<String>) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let nonempty = |k: &str| env(k).filter(|v| !v.is_empty());
+    let base = if cfg!(windows) {
+        PathBuf::from(nonempty("LOCALAPPDATA")?)
+    } else if cfg!(target_os = "macos") {
+        PathBuf::from(nonempty("HOME")?).join("Library/Application Support")
+    } else if let Some(x) = nonempty("XDG_DATA_HOME") {
+        PathBuf::from(x)
+    } else {
+        PathBuf::from(nonempty("HOME")?).join(".local/share")
+    };
+    Some(base.join("mahzenterm"))
+}
+
+/// Data directory for the current machine.
+pub fn data_dir() -> Option<std::path::PathBuf> {
+    data_dir_with(|k| std::env::var(k).ok())
+}
+
+/// `path` with the `bin` folder of every tool MahzenTerm installed (`<data>/tools/<name>/bin`) added at the end.
+/// Pure over the given data folder, so it can be tested; programs found there need no change to the user's `PATH`.
+pub fn path_with_managed_tools(
+    path: Option<&std::ffi::OsStr>,
+    data: Option<&std::path::Path>,
+) -> std::ffi::OsString {
+    let mut dirs: Vec<std::path::PathBuf> = path
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+    if let Some(tools) = data.map(|d| d.join("tools")) {
+        let mut found: Vec<_> = std::fs::read_dir(tools)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|e| e.path().join("bin"))
+            .filter(|b| b.is_dir())
+            .collect();
+        found.sort();
+        for b in found {
+            if !dirs.contains(&b) {
+                dirs.push(b);
+            }
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
+/// `PATH` as programs the user installed through MahzenTerm should see it.
+pub fn path_with_installed_tools() -> std::ffi::OsString {
+    path_with_managed_tools(std::env::var_os("PATH").as_deref(), data_dir().as_deref())
 }
 
 /// Current working directory of another process, when the OS lets us read it.
@@ -170,6 +253,30 @@ pub fn open_url(url: &str) -> Result<(), OpenError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_cache_dir_follows_the_platform_rules_and_needs_a_home() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        assert_eq!(cache_dir_with(env(&[])), None);
+        if cfg!(windows) {
+            assert!(cache_dir_with(env(&[("LOCALAPPDATA", "C:\\L")])).is_some());
+        } else if cfg!(target_os = "macos") {
+            let d = cache_dir_with(env(&[("HOME", "/Users/a")])).unwrap();
+            assert!(d.ends_with("Library/Caches/mahzenterm"));
+        } else {
+            let d = cache_dir_with(env(&[("HOME", "/home/a"), ("XDG_CACHE_HOME", "/x")])).unwrap();
+            assert_eq!(d, std::path::PathBuf::from("/x/mahzenterm"));
+            let d = cache_dir_with(env(&[("HOME", "/home/a")])).unwrap();
+            assert_eq!(d, std::path::PathBuf::from("/home/a/.cache/mahzenterm"));
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -393,6 +500,27 @@ pub fn add_tool_dirs_to_path() {
 
 #[cfg(test)]
 mod path_tests {
+    #[test]
+    fn installed_tools_are_found_through_their_bin_folders() {
+        let d = std::env::temp_dir().join(format!("mz-tools-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("tools/jdtls/bin")).unwrap();
+        std::fs::create_dir_all(d.join("tools/empty")).unwrap();
+        let out = super::path_with_managed_tools(Some(std::ffi::OsStr::new("/usr/bin")), Some(&d));
+        let dirs: Vec<_> = std::env::split_paths(&out).collect();
+        assert_eq!(
+            dirs,
+            [
+                Path::new("/usr/bin").to_path_buf(),
+                d.join("tools/jdtls/bin")
+            ]
+        );
+        assert_eq!(
+            super::path_with_managed_tools(None, Some(Path::new("/definitely/missing"))),
+            std::ffi::OsString::new()
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     use std::path::Path;
 
     #[test]

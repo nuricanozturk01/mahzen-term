@@ -338,6 +338,7 @@ pub fn run_commands(root: &Path, file: Option<&Path>) -> Vec<RunCommand> {
             _ => {}
         }
     }
+    let file_entries = out.len();
     if has("Cargo.toml") {
         out.push(RunCommand::new("cargo run", "cargo", &["run"], root));
         out.push(RunCommand::new("cargo test", "cargo", &["test"], root));
@@ -468,10 +469,111 @@ pub fn run_commands(root: &Path, file: Option<&Path>) -> Vec<RunCommand> {
     if has("deno.json") {
         out.push(RunCommand::new("deno task", "deno", &["task"], root));
     }
+    framework_commands(root, &mut out, file_entries);
     // No two entries with the same title.
     let mut seen = std::collections::HashSet::new();
     out.retain(|c| seen.insert(c.title.clone()));
     out
+}
+
+/// The start of a text file (at most 64 KiB), lowercased; empty when it cannot be read.
+fn head_lower(path: &Path) -> String {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.take(64 * 1024).read_to_end(&mut buf);
+    }
+    String::from_utf8_lossy(&buf).to_lowercase()
+}
+
+/// Commands that belong to a framework, found by what the project files mention. Put in front of the generic ones
+/// (a Spring project wants `spring-boot:run` before `mvn test`).
+fn framework_commands(root: &Path, out: &mut Vec<RunCommand>, file_entries: usize) {
+    let has = |f: &str| root.join(f).exists();
+    let mut first: Vec<RunCommand> = Vec::new();
+    let mut add = |title: &str, program: &str, args: &[&str]| {
+        first.push(RunCommand::new(title, program, args, root));
+    };
+    // Spring Boot (Maven or Gradle), with the project's own wrapper when it has one.
+    if has("pom.xml") && head_lower(&root.join("pom.xml")).contains("spring-boot") {
+        let mvn = if has("mvnw") && !cfg!(windows) {
+            "./mvnw"
+        } else {
+            "mvn"
+        };
+        add("spring-boot:run", mvn, &["spring-boot:run"]);
+    }
+    for gradle_file in ["build.gradle", "build.gradle.kts"] {
+        if has(gradle_file) {
+            let text = head_lower(&root.join(gradle_file));
+            let g = if has("gradlew") && !cfg!(windows) {
+                "./gradlew"
+            } else {
+                "gradle"
+            };
+            if text.contains("org.springframework.boot") {
+                add("gradle bootRun", g, &["bootRun"]);
+            }
+            if text.contains("com.android.") {
+                add("gradle assembleDebug", g, &["assembleDebug"]);
+            }
+        }
+    }
+    // Django, Flask (FastAPI needs the module name, which cannot be guessed).
+    if has("manage.py") {
+        let py = if cfg!(windows) { "python" } else { "python3" };
+        add("manage.py test", py, &["manage.py", "test"]);
+        add("manage.py migrate", py, &["manage.py", "migrate"]);
+    }
+    let py_deps = ["requirements.txt", "pyproject.toml"]
+        .iter()
+        .map(|f| head_lower(&root.join(f)))
+        .collect::<String>();
+    if py_deps.contains("flask") && !has("manage.py") {
+        add("flask run", "flask", &["run"]);
+    }
+    // Rails, Laravel, .NET, Flutter, Docker Compose.
+    if has("bin/rails") {
+        add("rails server", "bin/rails", &["server"]);
+        add("rails test", "bin/rails", &["test"]);
+    }
+    if has("artisan") {
+        add("php artisan serve", "php", &["artisan", "serve"]);
+        add("php artisan test", "php", &["artisan", "test"]);
+    }
+    let dotnet = std::fs::read_dir(root)
+        .map(|rd| {
+            rd.filter_map(Result::ok).any(|e| {
+                let n = e.file_name().to_string_lossy().to_lowercase();
+                n.ends_with(".csproj") || n.ends_with(".sln") || n.ends_with(".fsproj")
+            })
+        })
+        .unwrap_or(false);
+    if dotnet {
+        add("dotnet run", "dotnet", &["run"]);
+        add("dotnet test", "dotnet", &["test"]);
+        add("dotnet build", "dotnet", &["build"]);
+    }
+    if has("pubspec.yaml") && head_lower(&root.join("pubspec.yaml")).contains("flutter:") {
+        add("flutter run", "flutter", &["run"]);
+        add("flutter test", "flutter", &["test"]);
+    }
+    for compose in [
+        "compose.yaml",
+        "compose.yml",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+    ] {
+        if has(compose) {
+            add("docker compose up", "docker", &["compose", "up"]);
+            add("docker compose down", "docker", &["compose", "down"]);
+            break;
+        }
+    }
+    // Framework entries go before the generic ones, but after the file being edited.
+    for (i, c) in first.into_iter().enumerate() {
+        out.insert(file_entries + i, c);
+    }
 }
 
 /// The program and arguments that run `cmd` in a terminal pane and keep the pane open until Enter, so the output can
@@ -499,6 +601,61 @@ pub fn in_terminal(cmd: &RunCommand) -> (String, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn frameworks_are_recognised_by_what_the_project_files_say_and_come_first() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        std::fs::write(
+            r.join("pom.xml"),
+            "<project><parent>spring-boot-starter-parent</parent></project>",
+        )
+        .unwrap();
+        std::fs::write(r.join("mvnw"), "").unwrap();
+        std::fs::write(r.join("manage.py"), "").unwrap();
+        std::fs::write(r.join("artisan"), "").unwrap();
+        std::fs::write(r.join("App.csproj"), "").unwrap();
+        std::fs::write(r.join("compose.yaml"), "services: {}\n").unwrap();
+        std::fs::write(
+            r.join("pubspec.yaml"),
+            "dependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        let cmds = run_commands(r, None);
+        let titles: Vec<&str> = cmds.iter().map(|c| c.title.as_str()).collect();
+        for t in [
+            "spring-boot:run",
+            "manage.py test",
+            "php artisan serve",
+            "dotnet run",
+            "docker compose up",
+            "flutter run",
+            "mvn test",
+        ] {
+            assert!(titles.contains(&t), "{t} missing in {titles:?}");
+        }
+        let spring = cmds
+            .iter()
+            .position(|c| c.title == "spring-boot:run")
+            .unwrap();
+        let generic = cmds.iter().position(|c| c.title == "mvn test").unwrap();
+        assert!(
+            spring < generic,
+            "the framework command comes before the generic one"
+        );
+        if !cfg!(windows) {
+            assert_eq!(
+                cmds[spring].program, "./mvnw",
+                "the project's own wrapper is used"
+            );
+        }
+        // A plain Maven project has no Spring command, and a missing file reads as empty.
+        let plain = tempfile::tempdir().unwrap();
+        std::fs::write(plain.path().join("pom.xml"), "<project/>").unwrap();
+        assert!(!run_commands(plain.path(), None)
+            .iter()
+            .any(|c| c.title == "spring-boot:run"));
+    }
+
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
@@ -573,7 +730,13 @@ mod tests {
         let found = scan(&d, 3, 100);
         let names: Vec<String> = found
             .iter()
-            .map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().into_owned())
+            // Windows writes `a\\b`: compare with one separator.
+            .map(|p| {
+                p.strip_prefix(&d)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
             .collect();
         assert_eq!(names, ["a/b/proj2", "a/proj1", "proj4", "work/proj3"]);
         assert_eq!(scan(&d, 1, 100).len(), 1, "depth 1 sees only proj4");

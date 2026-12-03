@@ -201,6 +201,12 @@ pub enum WorkspaceError {
     LastPane,
     #[error("cannot close the last tab")]
     LastTab,
+    #[error("workspace {0} does not exist; there are only {1}")]
+    NoSuchWorkspace(usize, usize),
+    #[error("cannot close the last workspace")]
+    LastWorkspace,
+    #[error("a workspace keeps at least one tab; open another tab first or close the tab instead")]
+    LastTabOfWorkspace,
 }
 
 /// One tab: a pane tree plus optional floating panes and docks.
@@ -584,6 +590,9 @@ fn resize_node(n: &mut Node, target: PaneId, axis: Axis, delta: f32, relative: b
     false
 }
 
+/// Tab ids of one workspace start this far apart from the next workspace's, so ids stay unique when a tab moves.
+const TAB_ID_STRIDE: u64 = 1 << 20;
+
 /// A window: ordered tabs and the active one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Window {
@@ -601,6 +610,39 @@ impl Window {
             tabs: vec![tab],
             next_tab: 1,
         }
+    }
+
+    /// A window with one terminal tab whose id (and every later one) starts at `base`.
+    pub fn with_tab_base(base: u64) -> Self {
+        let tab = Tab::new(TabId(base), PaneKind::terminal());
+        Self {
+            active: tab.id,
+            tabs: vec![tab],
+            next_tab: base + 1,
+        }
+    }
+
+    /// Take a tab that came from another window and make it the active one.
+    ///
+    /// The window's own counter is left alone: ids are handed out from a range of their own per workspace, so a tab
+    /// that arrives with an id from another range cannot meet a new id made here (bumping the counter would
+    /// let two workspaces hand out the same id).
+    pub fn adopt_tab(&mut self, tab: Tab) {
+        self.active = tab.id;
+        self.tabs.push(tab);
+    }
+
+    /// Take a tab out (for another window). The last tab stays: a window is never empty.
+    pub fn take_tab(&mut self, id: TabId) -> Result<Tab, WorkspaceError> {
+        let idx = self.index_of(id).ok_or(WorkspaceError::NoSuchTab(id))?;
+        if self.tabs.len() == 1 {
+            return Err(WorkspaceError::LastTabOfWorkspace);
+        }
+        let tab = self.tabs.remove(idx);
+        if self.active == id {
+            self.active = self.tabs[idx.min(self.tabs.len() - 1)].id;
+        }
+        Ok(tab)
     }
 
     /// Open a new tab after the active one and activate it.
@@ -674,6 +716,16 @@ impl Window {
     /// at least one tab, unique tab ids, a valid active tab, and per tab: unique pane ids, a focused pane that
     /// exists, a zoomed pane that exists, split ratios in range. Returns a description of the first problem.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_structure()?;
+        if self.tabs.iter().any(|t| t.id.0 >= self.next_tab) {
+            return Err("a tab id is beyond the window counter".into());
+        }
+        Ok(())
+    }
+
+    /// Like [`Window::validate`] without the tab-id counter check: a window of a workspace set may hold a tab that
+    /// came from another workspace, whose id lies in that workspace's id range (uniqueness is checked by the set).
+    pub fn validate_structure(&self) -> Result<(), String> {
         if self.tabs.is_empty() {
             return Err("window has no tabs".into());
         }
@@ -710,9 +762,6 @@ impl Window {
                 return Err(format!("tab {:?} has a pane id beyond its counter", t.id));
             }
         }
-        if self.tabs.iter().any(|t| t.id.0 >= self.next_tab) {
-            return Err("a tab id is beyond the window counter".into());
-        }
         Ok(())
     }
 }
@@ -729,6 +778,308 @@ fn ratios_in_range(n: &Node) -> bool {
 impl Default for Window {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Named groups of tabs: one is shown (it lives in the caller's [`Window`]), the others wait here with their
+/// terminals still running. Switching swaps windows; tab ids stay unique across all of them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "WorkspacesSaved", into = "WorkspacesSaved")]
+pub struct Workspaces {
+    /// Stable ids, one per workspace: a window remembers which workspace it shows by id, and positions change.
+    ids: Vec<u64>,
+    next_id: u64,
+    names: Vec<String>,
+    /// The windows of every workspace except the current one (`None` at the current index).
+    parked: Vec<Option<Window>>,
+    current: usize,
+    next_base: u64,
+}
+
+/// The file form of [`Workspaces`]: TOML has no `None` inside arrays, so the parked windows are listed without a gap
+/// at the current index.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WorkspacesSaved {
+    #[serde(default)]
+    ids: Vec<u64>,
+    #[serde(default)]
+    next_id: u64,
+    names: Vec<String>,
+    current: usize,
+    next_base: u64,
+    parked: Vec<Window>,
+}
+
+impl From<Workspaces> for WorkspacesSaved {
+    fn from(w: Workspaces) -> Self {
+        Self {
+            ids: w.ids,
+            next_id: w.next_id,
+            names: w.names,
+            current: w.current,
+            next_base: w.next_base,
+            parked: w.parked.into_iter().flatten().collect(),
+        }
+    }
+}
+
+impl From<WorkspacesSaved> for Workspaces {
+    fn from(s: WorkspacesSaved) -> Self {
+        let mut windows = s.parked.into_iter();
+        let parked = (0..s.names.len())
+            .map(|i| if i == s.current { None } else { windows.next() })
+            .collect();
+        // Files from before ids existed get them from the order.
+        let (ids, next_id) = if s.ids.len() == s.names.len() {
+            (s.ids, s.next_id)
+        } else {
+            ((0..s.names.len() as u64).collect(), s.names.len() as u64)
+        };
+        Self {
+            ids,
+            next_id,
+            names: s.names,
+            parked,
+            current: s.current,
+            next_base: s.next_base,
+        }
+    }
+}
+
+impl Default for Workspaces {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Workspaces {
+    /// One workspace, "1". Its window is the one the caller already has (ids from 0).
+    pub fn new() -> Self {
+        Self {
+            ids: vec![0],
+            next_id: 1,
+            names: vec!["1".into()],
+            parked: vec![None],
+            current: 0,
+            next_base: TAB_ID_STRIDE,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    pub fn current(&self) -> usize {
+        self.current
+    }
+
+    /// The stable id of the workspace at `index`.
+    pub fn id(&self, index: usize) -> Option<u64> {
+        self.ids.get(index).copied()
+    }
+
+    /// Where the workspace with this id is now.
+    pub fn index_of(&self, id: u64) -> Option<usize> {
+        self.ids.iter().position(|i| *i == id)
+    }
+
+    /// The workspace that holds `tab` (`shown` is the window of the current one).
+    pub fn locate_tab(&self, shown: &Window, tab: TabId) -> Option<usize> {
+        if shown.tabs.iter().any(|t| t.id == tab) {
+            return Some(self.current);
+        }
+        self.parked.iter().position(|w| {
+            w.as_ref()
+                .is_some_and(|w| w.tabs.iter().any(|t| t.id == tab))
+        })
+    }
+
+    /// Close workspace `index`, which must not be the shown one; its window is returned.
+    pub fn close_parked(&mut self, index: usize) -> Result<Window, WorkspaceError> {
+        self.check(index)?;
+        if self.names.len() == 1 {
+            return Err(WorkspaceError::LastWorkspace);
+        }
+        let Some(window) = self.parked[index].take() else {
+            return Err(WorkspaceError::NoSuchWorkspace(index, self.names.len()));
+        };
+        self.names.remove(index);
+        self.parked.remove(index);
+        self.ids.remove(index);
+        if index < self.current {
+            self.current -= 1;
+        }
+        Ok(window)
+    }
+
+    pub fn name(&self, index: usize) -> Option<&str> {
+        self.names.get(index).map(String::as_str)
+    }
+
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// The window of workspace `index` when it is parked (not the current one).
+    pub fn parked(&self, index: usize) -> Option<&Window> {
+        self.parked.get(index).and_then(Option::as_ref)
+    }
+
+    /// Every parked window, for work that must see all tabs (which terminals to keep running, unsaved files).
+    pub fn parked_windows(&self) -> impl Iterator<Item = &Window> {
+        self.parked.iter().flatten()
+    }
+
+    /// Parked windows, mutably (cleaning restored data).
+    pub fn parked_windows_mut(&mut self) -> impl Iterator<Item = &mut Window> {
+        self.parked.iter_mut().flatten()
+    }
+
+    fn check(&self, index: usize) -> Result<(), WorkspaceError> {
+        if index < self.names.len() {
+            Ok(())
+        } else {
+            Err(WorkspaceError::NoSuchWorkspace(index, self.names.len()))
+        }
+    }
+
+    /// Open a new workspace after the current one, with a fresh terminal tab, and show it.
+    pub fn create(&mut self, shown: &mut Window, name: Option<&str>) -> usize {
+        let at = self.current + 1;
+        let base = self.next_base;
+        self.next_base += TAB_ID_STRIDE;
+        let fresh = Window::with_tab_base(base);
+        let label = name
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map_or_else(|| self.unused_number(), |n| n.chars().take(40).collect());
+        let old = std::mem::replace(shown, fresh);
+        self.parked[self.current] = Some(old);
+        self.names.insert(at, label);
+        self.parked.insert(at, None);
+        self.ids.insert(at, self.next_id);
+        self.next_id += 1;
+        self.current = at;
+        at
+    }
+
+    fn unused_number(&self) -> String {
+        (1..)
+            .map(|n: usize| n.to_string())
+            .find(|n| !self.names.contains(n))
+            .unwrap_or_default()
+    }
+
+    /// Show workspace `index`: the shown window goes away and the parked one takes its place.
+    pub fn switch(&mut self, shown: &mut Window, index: usize) -> Result<(), WorkspaceError> {
+        self.check(index)?;
+        if index == self.current {
+            return Ok(());
+        }
+        let Some(target) = self.parked[index].take() else {
+            return Err(WorkspaceError::NoSuchWorkspace(index, self.names.len()));
+        };
+        let old = std::mem::replace(shown, target);
+        self.parked[self.current] = Some(old);
+        self.current = index;
+        Ok(())
+    }
+
+    /// Next (`step` 1) or previous (-1) workspace, wrapping.
+    pub fn cycle(&mut self, shown: &mut Window, step: isize) -> Result<usize, WorkspaceError> {
+        let n = self.names.len() as isize;
+        let to = (self.current as isize + step).rem_euclid(n) as usize;
+        self.switch(shown, to)?;
+        Ok(to)
+    }
+
+    /// Send tab `id` of the shown window to workspace `index` (it becomes that workspace's active tab).
+    /// The shown window keeps at least one tab. Returns the index; the caller decides whether to follow.
+    pub fn move_tab(
+        &mut self,
+        shown: &mut Window,
+        id: TabId,
+        index: usize,
+    ) -> Result<(), WorkspaceError> {
+        self.check(index)?;
+        if index == self.current {
+            return Ok(());
+        }
+        let tab = shown.take_tab(id)?;
+        match self.parked[index].as_mut() {
+            Some(w) => w.adopt_tab(tab),
+            None => unreachable!("only the current workspace has no parked window"),
+        }
+        Ok(())
+    }
+
+    /// Rename the current or another workspace (empty names are refused by keeping the old one).
+    pub fn rename(&mut self, index: usize, name: &str) -> Result<(), WorkspaceError> {
+        self.check(index)?;
+        let name: String = name.trim().chars().take(40).collect();
+        if !name.is_empty() {
+            self.names[index] = name;
+        }
+        Ok(())
+    }
+
+    /// Close the current workspace: its tabs are returned (the caller stops their terminals) and the neighbour is
+    /// shown. The last workspace cannot be closed.
+    pub fn close_current(&mut self, shown: &mut Window) -> Result<Window, WorkspaceError> {
+        if self.names.len() == 1 {
+            return Err(WorkspaceError::LastWorkspace);
+        }
+        let at = self.current;
+        let to = if at + 1 < self.names.len() {
+            at + 1
+        } else {
+            at - 1
+        };
+        let Some(next) = self.parked[to].take() else {
+            return Err(WorkspaceError::NoSuchWorkspace(to, self.names.len()));
+        };
+        let closed = std::mem::replace(shown, next);
+        self.names.remove(at);
+        self.parked.remove(at);
+        self.ids.remove(at);
+        self.current = if to > at { to - 1 } else { to };
+        Ok(closed)
+    }
+
+    /// Check what a restored (hand-edited or corrupt) set must satisfy.
+    pub fn validate(&self, shown: &Window) -> Result<(), String> {
+        if self.names.is_empty()
+            || self.names.len() != self.parked.len()
+            || self.names.len() != self.ids.len()
+        {
+            return Err("workspace list is inconsistent".into());
+        }
+        if self.current >= self.names.len() || self.parked[self.current].is_some() {
+            return Err("current workspace is wrong".into());
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        let mut add = |w: &Window| -> Result<(), String> {
+            w.validate_structure()?;
+            for t in &w.tabs {
+                if !ids.insert(t.id) {
+                    return Err("a tab id is used by two workspaces".into());
+                }
+            }
+            Ok(())
+        };
+        add(shown)?;
+        for (i, p) in self.parked.iter().enumerate() {
+            match (i == self.current, p) {
+                (true, None) => {}
+                (false, Some(w)) => add(w)?,
+                _ => return Err("a parked workspace has no window".into()),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1102,6 +1453,181 @@ mod tests {
                 copy.zoomed = None;
                 let area: f32 = copy.layout().iter().map(|(_, r)| r.w * r.h).sum();
                 prop_assert!((area - 1.0).abs() < 1e-3);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod workspaces_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn tab_ids(w: &Window) -> Vec<u64> {
+        w.tabs.iter().map(|t| t.id.0).collect()
+    }
+
+    #[test]
+    fn a_new_workspace_is_shown_and_the_old_one_waits_with_its_tabs() {
+        let mut w = Window::new();
+        w.new_tab(PaneKind::terminal());
+        let before = tab_ids(&w);
+        let mut ws = Workspaces::new();
+        let at = ws.create(&mut w, Some("api"));
+        assert_eq!((at, ws.current(), ws.len()), (1, 1, 2));
+        assert_eq!(ws.name(1), Some("api"));
+        assert_eq!(w.tabs.len(), 1, "a fresh workspace has one tab");
+        assert_eq!(
+            tab_ids(ws.parked(0).unwrap()),
+            before,
+            "nothing of the old one is lost"
+        );
+        ws.switch(&mut w, 0).unwrap();
+        assert_eq!(tab_ids(&w), before);
+        assert_eq!(ws.current(), 0);
+        assert!(ws.validate(&w).is_ok());
+    }
+
+    #[test]
+    fn tab_ids_stay_unique_when_a_tab_moves_between_workspaces() {
+        let mut w = Window::new();
+        let mut ws = Workspaces::new();
+        w.new_tab(PaneKind::terminal());
+        let moving = w.active;
+        ws.create(&mut w, None);
+        w.new_tab(PaneKind::terminal());
+        ws.switch(&mut w, 0).unwrap();
+        ws.move_tab(&mut w, moving, 1).unwrap();
+        assert!(!tab_ids(&w).contains(&moving.0));
+        assert!(tab_ids(ws.parked(1).unwrap()).contains(&moving.0));
+        // The moved tab is the active one over there, and new tabs there never reuse its id.
+        ws.switch(&mut w, 1).unwrap();
+        assert_eq!(w.active, moving);
+        let fresh = w.new_tab(PaneKind::terminal());
+        assert_ne!(fresh, moving);
+        assert!(ws.validate(&w).is_ok());
+    }
+
+    #[test]
+    fn the_last_tab_and_the_last_workspace_stay() {
+        let mut w = Window::new();
+        let mut ws = Workspaces::new();
+        ws.create(&mut w, None);
+        let only = w.active;
+        assert_eq!(
+            ws.move_tab(&mut w, only, 0),
+            Err(WorkspaceError::LastTabOfWorkspace)
+        );
+        assert_eq!(w.tabs.len(), 1);
+        assert_eq!(
+            ws.move_tab(&mut w, only, 9),
+            Err(WorkspaceError::NoSuchWorkspace(9, 2))
+        );
+        assert!(ws.switch(&mut w, 5).is_err());
+        let closed = ws.close_current(&mut w).unwrap();
+        assert_eq!(closed.tabs.len(), 1);
+        assert_eq!((ws.len(), ws.current()), (1, 0));
+        assert_eq!(ws.close_current(&mut w), Err(WorkspaceError::LastWorkspace));
+        assert!(ws.validate(&w).is_ok());
+    }
+
+    #[test]
+    fn cycling_wraps_and_names_are_cleaned() {
+        let mut w = Window::new();
+        let mut ws = Workspaces::new();
+        ws.create(&mut w, Some("  "));
+        ws.create(&mut w, Some(&"x".repeat(100)));
+        assert_eq!(ws.name(1), Some("2"), "a blank name becomes a free number");
+        assert_eq!(ws.name(2).unwrap().chars().count(), 40);
+        assert_eq!(ws.cycle(&mut w, 1).unwrap(), 0, "wraps forward");
+        assert_eq!(ws.cycle(&mut w, -1).unwrap(), 2, "wraps back");
+        ws.rename(0, "").unwrap();
+        assert_eq!(ws.name(0), Some("1"), "an empty rename keeps the old name");
+        ws.rename(0, "home").unwrap();
+        assert_eq!(ws.name(0), Some("home"));
+    }
+
+    #[test]
+    fn ids_stay_with_their_workspace_when_positions_change() {
+        let mut w = Window::new();
+        let mut ws = Workspaces::new();
+        let first = ws.id(0).unwrap();
+        ws.create(&mut w, Some("b"));
+        let second = ws.id(1).unwrap();
+        ws.create(&mut w, Some("c"));
+        let third = ws.id(2).unwrap();
+        assert_eq!((first, second, third), (0, 1, 2));
+        // A workspace opened in the middle gets a new id; the others keep theirs.
+        ws.switch(&mut w, 0).unwrap();
+        ws.create(&mut w, Some("mid"));
+        assert_eq!(ws.index_of(second), Some(2));
+        assert_eq!(ws.index_of(third), Some(3));
+        // Closing a parked workspace keeps the shown one shown.
+        let shown_id = ws.id(ws.current()).unwrap();
+        let _ = ws.close_parked(3).unwrap();
+        assert_eq!(ws.id(ws.current()), Some(shown_id));
+        assert_eq!(ws.index_of(third), None);
+        assert!(ws.validate(&w).is_ok());
+        // A tab is found in the workspace that holds it.
+        let tab = w.active;
+        assert_eq!(ws.locate_tab(&w, tab), Some(ws.current()));
+        assert_eq!(ws.locate_tab(&w, TabId(999_999_999)), None);
+    }
+
+    #[test]
+    fn restored_sets_are_checked() {
+        let w = Window::new();
+        let mut ws = Workspaces::new();
+        assert!(ws.validate(&w).is_ok());
+        ws.names.push("x".into());
+        assert!(ws.validate(&w).is_err(), "names and windows must match");
+        ws.parked.push(Some(Window::new()));
+        assert!(
+            ws.validate(&w).is_err(),
+            "two workspaces may not share tab id 0"
+        );
+    }
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Create,
+        Switch(usize),
+        Cycle(bool),
+        NewTab,
+        CloseTab,
+        MoveTab(usize),
+        CloseWorkspace,
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            Just(Op::Create),
+            (0usize..6).prop_map(Op::Switch),
+            any::<bool>().prop_map(Op::Cycle),
+            Just(Op::NewTab),
+            Just(Op::CloseTab),
+            (0usize..6).prop_map(Op::MoveTab),
+            Just(Op::CloseWorkspace),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn whatever_is_done_the_set_stays_valid_and_no_tab_is_lost_or_doubled(ops in proptest::collection::vec(op(), 0..60)) {
+            let mut w = Window::new();
+            let mut ws = Workspaces::new();
+            for o in ops {
+                match o {
+                    Op::Create => { ws.create(&mut w, None); }
+                    Op::Switch(i) => { let _ = ws.switch(&mut w, i); }
+                    Op::Cycle(f) => { let _ = ws.cycle(&mut w, if f { 1 } else { -1 }); }
+                    Op::NewTab => { w.new_tab(PaneKind::terminal()); }
+                    Op::CloseTab => { let id = w.active; let _ = w.close_tab(id); }
+                    Op::MoveTab(i) => { let id = w.active; let _ = ws.move_tab(&mut w, id, i); }
+                    Op::CloseWorkspace => { let _ = ws.close_current(&mut w); }
+                }
+                prop_assert!(ws.validate(&w).is_ok(), "{:?}", ws.validate(&w));
+                prop_assert!(!w.tabs.is_empty());
             }
         }
     }

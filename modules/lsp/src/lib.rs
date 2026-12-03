@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 
 pub use proto::{
     apply_edits, parse_signature_help, parse_symbols, parse_text_edits, parse_workspace_edit,
-    FileEdit, Signature, Symbol, TextEdit, MAX_EDITS, MAX_EDIT_FILES,
+    single_change, FileEdit, RangeChange, Signature, Symbol, TextEdit, MAX_EDITS, MAX_EDIT_FILES,
 };
 pub use proto::{
     char_col, parse_completions, parse_hover, parse_locations, path_to_uri, plain_snippet,
@@ -33,6 +33,9 @@ pub use proto::{
 /// Command ids of this module.
 pub mod id {
     pub const RESTART: &str = "lsp.restart";
+    pub const STATUS: &str = "lsp.status";
+    pub const INSTALL: &str = "lsp.install";
+    pub const BROWSE: &str = "lsp.browse";
 }
 
 /// `[modules.lsp]` in the config.
@@ -46,6 +49,9 @@ pub struct Settings {
     pub auto: bool,
     /// Languages that get no language server at all.
     pub disabled: Vec<String>,
+    /// Stop a server nobody has used for this many minutes (it comes back when its file is focused again).
+    /// Big servers such as jdtls hold hundreds of MB. 0 keeps servers running.
+    pub idle_minutes: u32,
 }
 
 impl Default for Settings {
@@ -54,6 +60,7 @@ impl Default for Settings {
             servers: BTreeMap::new(),
             auto: true,
             disabled: Vec::new(),
+            idle_minutes: 15,
         }
     }
 }
@@ -83,11 +90,36 @@ pub struct Server {
 }
 
 impl Server {
+    /// The arguments with placeholders filled in: `{project}` (the workspace folder), `{cache}` (a disposable data
+    /// folder) and `{root_hash}` (a short stable id of the workspace, so each project gets its own server data).
+    pub fn expanded(&self, root: &Path, cache: &Path) -> Server {
+        let hash = format!("{:016x}", fnv1a(root.to_string_lossy().as_bytes()));
+        let fill = |a: &str| {
+            a.replace("{project}", &root.to_string_lossy())
+                .replace("{cache}", &cache.to_string_lossy())
+                .replace("{root_hash}", &hash)
+        };
+        Server {
+            command: self.command.clone(),
+            args: self.args.iter().map(|a| fill(a)).collect(),
+        }
+    }
+
     /// A command is usable when it is a bare program name or an absolute path, without control characters.
     pub fn usable(&self) -> bool {
         let c = self.command.as_str();
         !c.is_empty() && !c.starts_with('-') && !c.chars().any(char::is_control)
     }
+}
+
+/// Above this size a change is sent as the whole text: finding the changed range costs a pass over both texts.
+const MAX_INCREMENTAL_BYTES: usize = 4 * 1024 * 1024;
+
+/// A stable 64-bit hash (FNV-1a): the same folder always maps to the same server data folder.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// What a running server tells the app.
@@ -104,12 +136,55 @@ pub enum Event {
         request: i64,
         result: Value,
     },
+    /// Progress the server reports for long work (importing a Maven project, indexing).
+    Progress {
+        lang: String,
+        token: String,
+        step: ProgressStep,
+    },
     /// The server ended (crash or exit).
     Exited { lang: String },
 }
 
+fn stderr_target(log: Option<&Path>) -> Stdio {
+    let Some(path) = log else {
+        return Stdio::null();
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    // Keep the log from growing for ever: start over once it passes 2 MiB.
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_or_else(|_| Stdio::null(), Stdio::from)
+}
+
+/// One step of a `$/progress` report.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProgressStep {
+    Begin {
+        title: String,
+        message: Option<String>,
+        percentage: Option<u32>,
+    },
+    Report {
+        message: Option<String>,
+        percentage: Option<u32>,
+    },
+    End {
+        message: Option<String>,
+    },
+}
+
 /// A running language server.
 pub struct Client {
+    /// Set when the server's `initialize` answer asks for incremental changes.
+    incremental: Arc<std::sync::atomic::AtomicBool>,
     lang: String,
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
@@ -124,6 +199,17 @@ impl Client {
         root: &Path,
         events: UnboundedSender<Event>,
     ) -> Result<Self, String> {
+        Self::start_logged(lang, server, root, events, None)
+    }
+
+    /// Like [`Client::start`], with the server's error output appended to `log` (so "why does it not work" has an answer).
+    pub fn start_logged(
+        lang: &str,
+        server: &Server,
+        root: &Path,
+        events: UnboundedSender<Event>,
+        log: Option<&Path>,
+    ) -> Result<Self, String> {
         if !server.usable() {
             return Err(format!("the {lang} server command cannot be used"));
         }
@@ -132,7 +218,7 @@ impl Client {
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(stderr_target(log))
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", server.command))?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
@@ -141,6 +227,8 @@ impl Client {
         let stdin = Arc::new(Mutex::new(stdin));
         let reader_lang = lang.to_owned();
         let reply_to = Arc::clone(&stdin);
+        let incremental = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let incremental_flag = Arc::clone(&incremental);
         std::thread::spawn(move || {
             let mut r = BufReader::new(stdout);
             while let Ok(Some(body)) = proto::read_message(&mut r) {
@@ -152,6 +240,13 @@ impl Client {
                     }
                     continue;
                 }
+                // The first answer (id 1) is `initialize`: note how the server wants changes.
+                if body.get("id").and_then(Value::as_i64) == Some(1) && body.get("method").is_none()
+                {
+                    if let Some(r) = body.get("result") {
+                        incremental_flag.store(proto::wants_incremental(r), Ordering::Release);
+                    }
+                }
                 if let Some(ev) = proto::event_from(&reader_lang, &body) {
                     if events.unbounded_send(ev).is_err() {
                         return;
@@ -161,6 +256,7 @@ impl Client {
             let _ = events.unbounded_send(Event::Exited { lang: reader_lang });
         });
         let client = Self {
+            incremental,
             lang: lang.to_owned(),
             child,
             stdin,
@@ -205,6 +301,21 @@ impl Client {
             "textDocument/didChange",
             proto::did_change(path, version, text),
         );
+    }
+
+    /// Send what changed between `old` (what the server has) and `new`: one small range when the server takes
+    /// incremental changes and the text is not huge, else the whole text.
+    pub fn did_change_from(&self, path: &Path, version: i64, old: &str, new: &str) {
+        if self.incremental.load(Ordering::Acquire) && old.len() <= MAX_INCREMENTAL_BYTES {
+            if let Some(change) = proto::single_change(old, new) {
+                self.notify(
+                    "textDocument/didChange",
+                    proto::did_change_range(path, version, &change),
+                );
+            }
+            return;
+        }
+        self.did_change(path, version, new);
     }
 
     pub fn did_close(&self, path: &Path) {
@@ -303,16 +414,63 @@ impl Module for LspModule {
     }
 
     fn commands(&self) -> Vec<CommandSpec> {
-        vec![CommandSpec::new(
-            id::RESTART,
-            "Language Servers: Restart",
-            "Editor",
-        )]
+        vec![
+            CommandSpec::new(id::RESTART, "Language Servers: Restart", "Editor"),
+            CommandSpec::new(id::STATUS, "Language Servers: Status", "Editor"),
+            CommandSpec::new(
+                id::BROWSE,
+                "Language Servers: Browse and Install...",
+                "Editor",
+            ),
+            CommandSpec::new(
+                id::INSTALL,
+                "Language Servers: Install for This File",
+                "Editor",
+            ),
+        ]
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn placeholders_give_every_project_its_own_server_data_folder() {
+        let server = Server {
+            command: "jdtls".into(),
+            args: vec![
+                "-data".into(),
+                "{cache}/jdtls/{root_hash}".into(),
+                "{project}".into(),
+            ],
+        };
+        let cache = Path::new("/c");
+        let a = server.expanded(Path::new("/work/a"), cache);
+        let b = server.expanded(Path::new("/work/b"), cache);
+        assert_ne!(a.args[1], b.args[1]);
+        assert_eq!(a, server.expanded(Path::new("/work/a"), cache), "stable");
+        assert!(a.args[1].starts_with("/c/jdtls/") && !a.args[1].contains('{'));
+        assert_eq!(a.args[2], "/work/a");
+        assert_eq!(a.command, "jdtls");
+    }
+
+    #[test]
+    fn the_java_default_gives_jdtls_its_own_data_folder() {
+        let dir = std::env::temp_dir().join(format!("mahzenterm-jdtls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("jdtls");
+        std::fs::write(&bin, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let s = Settings::default().server_for("java", Some(dir.as_os_str()));
+        let s = s.expect("jdtls is found on the given PATH");
+        assert_eq!(s.args[0], "-data");
+        assert!(s.args[1].contains("{root_hash}"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

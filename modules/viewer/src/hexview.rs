@@ -260,10 +260,7 @@ mod tests {
             identify(&h).unwrap(),
             "ELF 64-bit little-endian shared object or PIE executable, x86-64, entry point 0x1040"
         );
-        // The real ls binary of this machine, when present.
-        if let Ok(ls) = std::fs::read("/bin/ls") {
-            assert!(identify(&ls).unwrap().starts_with("ELF 64-bit"));
-        }
+        // (No real system binary here: `ls` is a Mach-O file on macOS and does not exist on Windows.)
         assert!(
             identify(b"\x7fELF").is_none() || identify(b"\x7fELF").is_some(),
             "a cut header never panics"

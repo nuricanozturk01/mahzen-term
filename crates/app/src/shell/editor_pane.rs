@@ -210,12 +210,12 @@ impl Shell {
             self.editor_queue.push((key, path));
         }
         // Forget editors whose pane is gone.
-        let live: std::collections::HashSet<PaneKey> = self
-            .window
-            .tabs
-            .iter()
+        let mut live: std::collections::HashSet<PaneKey> = self
+            .all_windows()
+            .flat_map(|w| w.tabs.iter())
             .flat_map(|t| t.pane_ids().into_iter().map(move |p| (t.id, p)))
             .collect();
+        live.extend(self.detached.values().copied()); // editors in their own windows stay open
         self.editors.retain(|k, _| live.contains(k));
         self.editor_loading.retain(|k, _| live.contains(k));
         self.editor_errors.retain(|k, _| live.contains(k));
@@ -285,6 +285,17 @@ impl Shell {
         text: Option<&str>,
     ) -> Option<Task<Message>> {
         let pane_key = self.focused_editor_key()?;
+        self.editor_key_for(pane_key, key, modifiers, text)
+    }
+
+    /// A key press for the editor pane `pane_key`, wherever its window is (a detached editor has its own window).
+    pub(super) fn editor_key_for(
+        &mut self,
+        pane_key: PaneKey,
+        key: &iced::keyboard::Key,
+        modifiers: iced::keyboard::Modifiers,
+        text: Option<&str>,
+    ) -> Option<Task<Message>> {
         let chord = commands::chord_from(key, modifiers)?;
         let effect = self.editors.get_mut(&pane_key)?.state.key(&chord, text)?;
         let task = self.editor_effect(pane_key, effect);
@@ -462,9 +473,8 @@ impl Shell {
 
     /// Every pane of the given tabs.
     pub(super) fn panes_of_tabs(&self, tabs: &[mahzenterm_core::workspace::TabId]) -> Vec<PaneKey> {
-        self.window
-            .tabs
-            .iter()
+        self.all_windows()
+            .flat_map(|w| w.tabs.iter())
             .filter(|t| tabs.contains(&t.id))
             .flat_map(|t| t.pane_ids().into_iter().map(move |p| (t.id, p)))
             .collect()
@@ -505,7 +515,9 @@ impl Shell {
         let t = self.tokens;
         let body: Element<'_, Message> = match self.editors.get(&key) {
             Some(p) => {
-                let focused = self.focused_key() == key && self.palette.is_none();
+                let focused = (self.focused_key() == key
+                    || self.detached.values().any(|k| *k == key))
+                    && self.palette.is_none();
                 mahzenterm_editor::view(p, t, self.metrics, focused, move |m| {
                     Message::EditorMsg(key, m)
                 })
@@ -520,9 +532,15 @@ impl Shell {
                     .into()
             }
         };
+        // A zero-sized rectangle means "fill the window" (an editor in a window of its own).
+        let (w, h) = if outer.width <= 0.0 || outer.height <= 0.0 {
+            (Length::Fill, Length::Fill)
+        } else {
+            (Length::Fixed(outer.width), Length::Fixed(outer.height))
+        };
         let framed = container(body)
-            .width(Length::Fixed(outer.width))
-            .height(Length::Fixed(outer.height))
+            .width(w)
+            .height(h)
             .style(move |_| container::background(t.bg));
         iced::widget::mouse_area(framed)
             .on_press(Message::FocusPane(key))
@@ -654,6 +672,126 @@ mod tests {
         assert_eq!(s.editors[&second].state.buffer.text(), "b\n");
         // Other shortcuts with Ctrl still pass through to the app.
         assert!(!s.explorer_key(&Key::Named(Named::ArrowDown), Modifiers::CTRL, None));
+    }
+
+    #[test]
+    fn the_explorer_follows_the_focused_editor_but_not_while_it_has_the_keyboard() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let a = dir.path().join("src/a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(&b, "b\n").unwrap();
+        let mut s = super::super::tests::shell();
+        s.explorer = Some(mahzenterm_explorer::Explorer::new(dir.path().to_path_buf()));
+        s.explorer_focus = false;
+        load(&mut s, &a);
+        s.follow_editor_in_explorer();
+        let selected = |s: &Shell| {
+            s.explorer
+                .as_ref()
+                .unwrap()
+                .selected_row()
+                .unwrap()
+                .path
+                .clone()
+        };
+        assert_eq!(
+            selected(&s),
+            a,
+            "the folder opened and the file is selected"
+        );
+        // With the explorer focused the user moves in it freely: it does not jump back.
+        s.explorer_focus = true;
+        s.explorer.as_mut().unwrap().select(0);
+        let before = selected(&s);
+        s.follow_editor_in_explorer();
+        assert_eq!(selected(&s), before);
+    }
+
+    #[test]
+    fn y_and_shift_y_in_the_explorer_copy_the_full_and_the_relative_path() {
+        use iced::keyboard::{Key, Modifiers};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.txt"), "a\n").unwrap();
+        let mut s = super::super::tests::shell();
+        s.explorer = Some(mahzenterm_explorer::Explorer::new(dir.path().to_path_buf()));
+        s.explorer_focus = true;
+        let src = dir.path().join("src");
+        assert!(s.explorer_key(&Key::Character("y".into()), Modifiers::empty(), Some("y")));
+        assert_eq!(s.clip_out.take(), Some(src.to_string_lossy().into_owned()));
+        assert!(s.explorer_key(&Key::Character("Y".into()), Modifiers::SHIFT, Some("Y")));
+        assert_eq!(s.clip_out.take(), Some("src".to_owned()));
+    }
+
+    #[test]
+    fn an_editor_can_move_to_its_own_window_keep_its_unsaved_text_and_come_back() {
+        use iced::keyboard::{Key, Modifiers};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one\n").unwrap();
+        let mut s = super::super::tests::shell();
+        let key = load(&mut s, &file);
+        // A second pane so the editor is not the only thing in its tab.
+        let _ = s.run_command("pane.split_right");
+        let _ = s.update(Message::FocusPane(key));
+        assert_eq!(s.focused_key(), key);
+        let _ = s.detach_focused();
+        assert_eq!(s.detached.len(), 1, "{:?}", s.problem);
+        assert!(s.editors.contains_key(&key), "the open file stays open");
+        // Typing in the detached window reaches the editor.
+        let id = *s.detached.keys().next().unwrap();
+        let ev = iced::keyboard::Event::KeyPressed {
+            key: Key::Character("x".into()),
+            modified_key: Key::Character("x".into()),
+            physical_key: iced::keyboard::key::Physical::Unidentified(
+                iced::keyboard::key::NativeCode::Unidentified,
+            ),
+            location: iced::keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: Some("x".into()),
+            repeat: false,
+        };
+        let _ = s.update(Message::KeyIn(id, ev));
+        assert!(
+            s.editors[&key].state.buffer.text().contains('x'),
+            "typed into the detached editor"
+        );
+        assert!(s.editors[&key].state.buffer.is_dirty());
+        // Closing the window brings the same editor back as a tab, unsaved text and all.
+        let tabs = s.window.tabs.len();
+        let _ = s.update(Message::WindowClosed(id));
+        assert!(s.detached.is_empty());
+        assert_eq!(s.window.tabs.len(), tabs + 1);
+        let back = s.focused_key();
+        assert!(s
+            .editors
+            .get(&back)
+            .is_some_and(|p| p.state.buffer.is_dirty()));
+        assert!(!s.editors.contains_key(&key));
+    }
+
+    #[test]
+    fn open_here_never_hands_a_directory_to_an_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/a.txt"), "a\n").unwrap();
+        let mut s = super::super::tests::shell();
+        s.explorer = Some(mahzenterm_explorer::Explorer::new(dir.path().to_path_buf()));
+        s.explorer_focus = true;
+        // The selected row is the folder `sub`: it becomes the project, no error.
+        let _ = s.open_editor_here();
+        assert_eq!(s.problem, None, "no 'is a directory' complaint");
+        assert_eq!(
+            s.project.as_ref().map(|p| p.root.clone()),
+            std::fs::canonicalize(dir.path().join("sub")).ok(),
+            "the project is the real path of the folder"
+        );
+        // A directory given straight to the opener is refused in words, never passed to an external editor.
+        s.problem = None;
+        s.open_in_editor(&mahzenterm_editor_bridge::Location::file(dir.path()));
+        assert!(s.problem.as_deref().unwrap_or("").contains("folder"));
     }
 
     #[test]

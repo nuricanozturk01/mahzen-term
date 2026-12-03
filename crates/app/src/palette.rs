@@ -201,6 +201,7 @@ pub fn view<'a>(
     themes: &'a Themes,
     theme_cmds: &'a HashMap<String, String>,
     t: Tokens,
+    rise: f32,
 ) -> Element<'a, Message> {
     let query = if palette.query.is_empty() {
         row![
@@ -329,7 +330,7 @@ pub fn view<'a>(
             .width(Length::Fill)
             .align_x(iced::Alignment::Center)
             .padding(Padding {
-                top: 64.0,
+                top: 64.0 + rise,
                 ..Padding::ZERO
             })
     ]

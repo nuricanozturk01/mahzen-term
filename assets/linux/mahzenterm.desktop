@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MahzenTerm
+GenericName=Terminal
+Comment=A terminal with depth: terminal, editor, browser and workspace in one window
+Exec=mahzenterm %F
+Icon=mahzenterm
+Terminal=false
+Categories=System;TerminalEmulator;Development;
+Keywords=terminal;shell;console;editor;
+StartupNotify=true

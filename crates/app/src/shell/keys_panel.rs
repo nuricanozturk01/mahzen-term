@@ -15,6 +15,9 @@ use mahzenterm_ui_kit::Tokens;
 use super::{commands, Message, Shell};
 use crate::keyfile::{self, Change};
 
+/// Marks a confirmation that is about a system-reserved key, not about another command.
+const SYSTEM_KEY: &str = "\u{0}system";
+
 /// Rows shown at once.
 const VISIBLE: usize = 12;
 
@@ -211,6 +214,26 @@ impl Shell {
                     takeover: vec![other],
                 },
             );
+        }
+        // A key the desktop may swallow: say so and ask for a second press.
+        let owners = crate::reserved::owners_of(&chord);
+        if !owners.is_empty() {
+            let confirmed = again
+                .as_ref()
+                .is_some_and(|(c, o)| *c == text && o == SYSTEM_KEY);
+            if !confirmed {
+                panel.mode = Mode::Capture {
+                    again: Some((text.clone(), SYSTEM_KEY.into())),
+                };
+                panel.notice = Some((
+                    format!(
+                        "{text} is taken by {} before MahzenTerm sees it: press it again to use it anyway, or other keys",
+                        owners.join(" / ")
+                    ),
+                    true,
+                ));
+                return Task::none();
+            }
         }
         panel.mode = Mode::Browse;
         self.keys_apply(
@@ -482,6 +505,30 @@ mod tests {
             s.keys_panel.is_none(),
             "Escape in the list closes the editor"
         );
+    }
+
+    #[test]
+    fn a_key_the_desktop_takes_asks_for_a_second_press() {
+        let mut s = super::super::tests::shell();
+        let _ = s.run_command(commands::id::KEYS_EDIT);
+        type_text(&mut s, "toggle pane zoom");
+        named(&mut s, Named::Enter);
+        let _ = press(&mut s, "Ctrl+Alt+T");
+        let notice = s.keys_panel.as_ref().unwrap().notice.clone().unwrap();
+        assert!(
+            notice.0.contains("taken by") && notice.0.contains("Cinnamon"),
+            "{notice:?}"
+        );
+        assert!(matches!(
+            s.keys_panel.as_ref().unwrap().mode,
+            Mode::Capture { again: Some(_) }
+        ));
+        // A different, free key is accepted at once.
+        let _ = press(&mut s, "Ctrl+Alt+Shift+Z");
+        assert!(!matches!(
+            s.keys_panel.as_ref().unwrap().mode,
+            Mode::Capture { .. }
+        ));
     }
 
     #[test]

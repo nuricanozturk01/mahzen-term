@@ -48,9 +48,33 @@ pub enum Feed {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plan {
     pub stats: Option<Duration>,
+    /// Also measure this program's own CPU and memory (reads every process, so only on request).
+    pub app: bool,
     pub redraw: Option<Duration>,
     /// `(widget id, shell line, period)`.
     pub commands: Vec<(String, String, Duration)>,
+}
+
+/// How much slower command widgets poll while the app is in the background.
+const BACKGROUND_SLOWDOWN: u32 = 5;
+
+impl Plan {
+    /// The plan for an app nobody is typing in: command widgets (kubectl, docker, scripts) poll several times
+    /// slower and scrolling text stops redrawing. Clocks and system stats stay as they are: they are cheap.
+    #[must_use]
+    pub fn for_background(mut self, background: bool) -> Self {
+        if !background {
+            return self;
+        }
+        for c in &mut self.commands {
+            c.2 *= BACKGROUND_SLOWDOWN;
+        }
+        if self.redraw.is_some_and(|d| d < CLOCK_TICK) {
+            // Only the animation needs frames this often; the clock still needs one per tick.
+            self.redraw = Some(CLOCK_TICK);
+        }
+        self
+    }
 }
 
 fn secs(def: &WidgetDef, default: Duration) -> Duration {
@@ -88,6 +112,10 @@ pub fn plan(
         let Some(def) = def else { continue };
         match def.kind {
             WidgetKind::Cpu | WidgetKind::Memory | WidgetKind::Load | WidgetKind::Uptime => {
+                faster(&mut out.stats, secs(&def, STATS_TICK));
+            }
+            WidgetKind::App => {
+                out.app = true;
                 faster(&mut out.stats, secs(&def, STATS_TICK));
             }
             WidgetKind::Clock => {
@@ -186,7 +214,12 @@ fn run(rx: &mpsc::Receiver<Plan>, out: &UnboundedSender<Feed>) {
         let now = Instant::now();
         if let Some(every) = plan.stats.filter(|_| stats_job.next <= now) {
             if let Some(s) = sampler.as_mut() {
-                if out.unbounded_send(Feed::Stats(s.sample())).is_err() {
+                let reading = if plan.app {
+                    s.sample_with_app()
+                } else {
+                    s.sample()
+                };
+                if out.unbounded_send(Feed::Stats(reading)).is_err() {
                     return;
                 }
             }
@@ -259,6 +292,25 @@ fn first_line(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_background_app_polls_commands_slower_and_stops_animating() {
+        let p = Plan {
+            stats: Some(Duration::from_secs(2)),
+            app: false,
+            redraw: Some(FRAME),
+            commands: vec![(
+                "k".into(),
+                "kubectl get pods".into(),
+                Duration::from_secs(10),
+            )],
+        };
+        assert_eq!(p.clone().for_background(false), p);
+        let b = p.for_background(true);
+        assert_eq!(b.commands[0].2, Duration::from_secs(50));
+        assert_eq!(b.redraw, Some(CLOCK_TICK));
+        assert_eq!(b.stats, Some(Duration::from_secs(2)));
+    }
+
     use super::*;
 
     fn defs(items: &[(&str, WidgetDef)]) -> BTreeMap<String, WidgetDef> {
@@ -277,6 +329,30 @@ mod tests {
             ..StatusbarConfig::default()
         };
         assert_eq!(plan(&tab, &status, &BTreeMap::new()), Plan::default());
+    }
+
+    #[test]
+    fn only_the_app_widget_asks_for_the_costly_per_process_reading() {
+        let with = |w: &str| {
+            plan(
+                &TabbarConfig::default(),
+                &StatusbarConfig {
+                    right: vec![w.into()],
+                    ..StatusbarConfig::default()
+                },
+                &BTreeMap::new(),
+            )
+        };
+        assert!(with("app").app);
+        assert!(!with("cpu").app);
+        assert!(
+            !plan(
+                &TabbarConfig::default(),
+                &StatusbarConfig::default(),
+                &BTreeMap::new()
+            )
+            .app
+        );
     }
 
     #[test]

@@ -354,8 +354,10 @@ impl<M> Canvas<'_, M> {
         let (cur_line, _) = buf.line_col(buf.cursor());
         // Is a block comment open where the screen starts?
         let mut in_block = false;
-        for l in st.scroll.saturating_sub(BLOCK_LOOKBACK)..st.scroll.min(buf.line_count()) {
-            syntax::highlight_line(st.lang, &buf.line(l), &mut in_block);
+        if !st.hl.active() {
+            for l in st.scroll.saturating_sub(BLOCK_LOOKBACK)..st.scroll.min(buf.line_count()) {
+                syntax::highlight_line(st.lang, &buf.line(l), &mut in_block);
+            }
         }
         let find: Vec<(usize, usize, bool)> = match &st.mode {
             Mode::Find {
@@ -452,7 +454,15 @@ impl<M> Canvas<'_, M> {
             // Text.
             let expanded: String = text_line.replace('\t', &" ".repeat(TAB_WIDTH));
             let mut col = 0usize;
-            for (tok, piece) in syntax::highlight_line(st.lang, &expanded, &mut in_block) {
+            // The grammar's colours when it has them for this exact line, else the line highlighter.
+            let pieces = match st.hl.line(line, &text_line) {
+                Some(p) => p
+                    .into_iter()
+                    .map(|(t, s)| (t, s.replace('\t', &" ".repeat(TAB_WIDTH))))
+                    .collect(),
+                None => syntax::highlight_line(st.lang, &expanded, &mut in_block),
+            };
+            for (tok, piece) in pieces {
                 if piece.trim().is_empty() {
                     col += piece.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>();
                     continue;
@@ -682,6 +692,10 @@ pub fn view<'a, M: Clone + 'a>(
                 .color(if st.buffer.is_dirty() { t.warn } else { t.text }),
             // The message takes the room left between the name and the position, and is cut there.
             container(middle).width(Length::Fill).clip(true),
+            text(st.server_status.clone().unwrap_or_default())
+                .size(12)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .color(t.accent),
             text(problems).size(12).color(t.danger),
             text(format!(
                 "{}   {}   {}",
