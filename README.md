@@ -7,7 +7,7 @@
 
 <p align="center">
 Terminal, code editor with language servers, file explorer, real browser, Git / Docker / Kubernetes panels and
-workspaces in one fast native window. Linux, macOS and Windows, written in Rust.
+workspaces in one fast native window. Opens text, images, PDF, video and archives too. Linux, macOS and Windows, written in Rust.
 Idle: about 28 MB of RAM and no CPU.
 </p>
 
@@ -253,6 +253,20 @@ Logins stay in the config folder (`tf web --private` for a throw-away profile).
 
 On **Linux Mint / GNOME** the desktop takes `Ctrl+Alt+Arrows`: use `Alt+Shift+Arrows` for pane focus. On **KDE** use
 `Ctrl+Alt+Shift+D` to detach a pane. On **Windows** the browser falls back to the text browser (no raw terminal mode).
+
+## Opening files
+
+Open a file from the explorer or with `mahzenterm FILE`; it shows in a pane, no other program window needed.
+
+| Files | What you get |
+|---|---|
+| Text, code, Markdown | Editor with highlighting; Markdown also has a rendered preview |
+| Images (PNG, JPEG, GIF, WebP, BMP, TIFF ...) | The picture in the pane |
+| PDF | Page by page, with zoom (needs poppler) |
+| Video and audio (MP4, MKV, WebM, MP3 ...) | Plays in the pane: pause, seek, full screen (needs ffmpeg) |
+| Archives (zip, tar, tar.gz, 7z) | Contents listed. RAR: `tf cat FILE.rar` (needs 7-Zip or unrar) |
+
+From any shell the same viewers are in [`tf`](#tf-the-helper-also-usable-from-any-shell).
 
 ## Workspaces
 
