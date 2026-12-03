@@ -98,10 +98,9 @@ pub fn detect(path: &Path, head: &[u8]) -> Kind {
     match ext.as_str() {
         "md" | "markdown" | "mdown" => Kind::Markdown,
         "csv" | "tsv" => Kind::Csv,
-        "" => match path.file_name().and_then(|n| n.to_str()) {
-            Some("Makefile" | "makefile") => Kind::Code("make".into()),
-            Some("Dockerfile") => Kind::Code("docker".into()),
-            _ => Kind::Text,
+        "" => match mahzenterm_core::syntax::language_for_path(path) {
+            Some(l) => Kind::Code(l.to_owned()),
+            None => Kind::Text,
         },
         e => match code::language_for_extension(e) {
             Some(l) => Kind::Code(l.to_owned()),

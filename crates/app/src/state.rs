@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 /// State file schema version.
 pub const VERSION: u32 = 1;
 
+/// How many recently opened projects are remembered.
+const MAX_RECENT_PROJECTS: usize = 15;
+
 /// How many recently used commands are remembered.
 pub const MAX_RECENT: usize = 8;
 
@@ -27,6 +30,10 @@ pub struct State {
     pub font_size: Option<f32>,
     /// Most recent command ids first.
     pub recent: Vec<String>,
+    /// Projects opened lately, newest first (folders).
+    pub recent_projects: Vec<String>,
+    /// The project that was open when the app closed.
+    pub project: Option<String>,
     /// Tabs and splits, with each pane's last known directory.
     pub window: Option<Window>,
     /// AI usage card: shown or hidden, and where the user dragged it (window pixels).
@@ -64,6 +71,14 @@ impl Default for WidgetState {
 }
 
 impl State {
+    /// Remember a project folder as the most recent one.
+    pub fn touch_project(&mut self, root: &str) {
+        self.recent_projects.retain(|r| r != root);
+        self.recent_projects.insert(0, root.to_owned());
+        self.recent_projects.truncate(MAX_RECENT_PROJECTS);
+        self.project = Some(root.to_owned());
+    }
+
     /// Remember a command as most recent.
     pub fn touch_recent(&mut self, id: &str) {
         self.recent.retain(|r| r != id);
@@ -192,6 +207,24 @@ mod tests {
     use mahzenterm_core::workspace::{Axis, PaneKind};
 
     #[test]
+    fn recent_projects_are_unique_newest_first_capped_and_the_last_is_remembered() {
+        let mut st = State::default();
+        for i in 0..20 {
+            st.touch_project(&format!("/p/{i}"));
+        }
+        st.touch_project("/p/5");
+        assert_eq!(st.recent_projects.len(), MAX_RECENT_PROJECTS);
+        assert_eq!(st.recent_projects[0], "/p/5");
+        assert_eq!(
+            st.recent_projects.iter().filter(|p| *p == "/p/5").count(),
+            1
+        );
+        assert_eq!(st.project.as_deref(), Some("/p/5"));
+        let text = toml::to_string(&st).unwrap();
+        assert!(text.contains("recent_projects"));
+    }
+
+    #[test]
     fn recent_commands_are_unique_newest_first_and_capped() {
         let mut s = State::default();
         for i in 0..12 {
@@ -217,6 +250,8 @@ mod tests {
             theme: Some("nord".into()),
             font_size: Some(17.0),
             recent: vec!["tab.new".into()],
+            recent_projects: vec!["/work/app".into()],
+            project: Some("/work/app".into()),
             window: Some(w),
             usage_visible: Some(true),
             usage_pos: Some([120.0, 80.0]),

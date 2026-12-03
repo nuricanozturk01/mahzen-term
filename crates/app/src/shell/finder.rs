@@ -26,6 +26,14 @@ const PAUSE: Duration = Duration::from_millis(180);
 pub enum Mode {
     Files,
     Text,
+    /// Recent and found projects; Enter opens one.
+    Projects,
+    /// Where a symbol is used (from the language server); Enter opens the place.
+    References,
+    /// The outline of the open file; Enter jumps there.
+    Symbols,
+    /// What the project can run; Enter starts it in a pane below.
+    Run,
 }
 
 /// One result row.
@@ -51,6 +59,12 @@ pub struct Finder {
     pub case_sensitive: bool,
     pub error: Option<String>,
     pub busy: bool,
+    /// For [`Mode::Run`]: the commands behind the rows.
+    pub runs: Vec<crate::project::RunCommand>,
+    /// For [`Mode::References`] and [`Mode::Symbols`]: every row, narrowed by what is typed.
+    pub all: Vec<Item>,
+    /// For [`Mode::Symbols`]: the file the outline belongs to.
+    pub file: Option<PathBuf>,
     /// Latest query generation, shared with the background searches so stale ones stop early.
     pub generation: Arc<AtomicU64>,
 }
@@ -68,6 +82,9 @@ impl Finder {
             case_sensitive: false,
             error: None,
             busy: true,
+            runs: Vec::new(),
+            all: Vec::new(),
+            file: None,
             generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -76,8 +93,32 @@ impl Finder {
         self.selected.saturating_sub(VISIBLE - 1)
     }
 
+    /// Narrow the ready-made rows by what is typed (every word must appear in the name or the detail).
+    fn narrow_all(&mut self) {
+        let words: Vec<String> = self
+            .query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        self.items = self
+            .all
+            .iter()
+            .filter(|i| {
+                let hay = format!("{} {}", i.path, i.detail).to_lowercase();
+                words.iter().all(|w| hay.contains(w))
+            })
+            .take(500)
+            .cloned()
+            .collect();
+        self.selected = 0;
+    }
+
     /// Recompute file results from the index (instant).
-    fn rank_files(&mut self) {
+    pub(super) fn rank_files(&mut self) {
+        if matches!(self.mode, Mode::References | Mode::Symbols) {
+            self.narrow_all();
+            return;
+        }
         let Some(index) = &self.index else { return };
         self.items = ps::rank(index, &self.query)
             .into_iter()
@@ -87,6 +128,12 @@ impl Finder {
                 detail: String::new(),
             })
             .collect();
+        if self.mode == Mode::Projects {
+            // What kind of project each folder is, for the rows that can be seen soon.
+            for item in self.items.iter_mut().take(60) {
+                item.detail = crate::project::Project::at(Path::new(&item.path)).kinds_label();
+            }
+        }
         self.selected = 0;
     }
 }
@@ -108,7 +155,11 @@ impl Shell {
             .or_else(|| self.focused_cwd())
             .or_else(mahzenterm_platform::home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
-        let root = project_root(&dir);
+        let root = self
+            .project
+            .as_ref()
+            .map(|p| p.root.clone())
+            .unwrap_or_else(|| project_root(&dir));
         self.palette = None;
         self.finder = Some(Finder::new(mode, root.clone()));
         crate::offload::task(
@@ -124,12 +175,159 @@ impl Shell {
         f.index = Some(index);
         f.busy = false;
         match f.mode {
-            Mode::Files => {
+            Mode::Files | Mode::Projects | Mode::Run | Mode::References | Mode::Symbols => {
                 f.rank_files();
                 Task::none()
             }
             Mode::Text => self.finder_search(),
         }
+    }
+
+    /// The project picker: recent projects first, then the ones found under the home folder.
+    pub(super) fn open_project_picker(&mut self) {
+        let home = mahzenterm_platform::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let mut list: Vec<String> = self
+            .state
+            .recent_projects
+            .iter()
+            .filter(|p| Path::new(p).is_dir())
+            .cloned()
+            .collect();
+        for found in crate::project::scan(&home, 3, 300) {
+            let s = found.to_string_lossy().into_owned();
+            if !list.contains(&s) {
+                list.push(s);
+            }
+        }
+        self.palette = None;
+        let mut f = Finder::new(Mode::Projects, home);
+        f.index = Some(list);
+        f.busy = false;
+        f.rank_files();
+        self.finder = Some(f);
+    }
+
+    /// The list of places where a symbol is used, with the text of each line.
+    pub(super) fn open_references_picker(&mut self, locations: &[mahzenterm_lsp::Location]) {
+        let root = self
+            .project
+            .as_ref()
+            .map(|p| p.root.clone())
+            .unwrap_or_default();
+        let mut by_file: std::collections::HashMap<PathBuf, Vec<String>> =
+            std::collections::HashMap::new();
+        let mut items = Vec::new();
+        for loc in locations.iter().take(500) {
+            let lines = by_file.entry(loc.path.clone()).or_insert_with(|| {
+                std::fs::read_to_string(&loc.path)
+                    .map(|t| t.lines().map(str::to_owned).collect())
+                    .unwrap_or_default()
+            });
+            let text = lines.get(loc.line).cloned().unwrap_or_default();
+            let col = mahzenterm_lsp::char_col(&text, loc.col) + 1;
+            let shown = loc
+                .path
+                .strip_prefix(&root)
+                .unwrap_or(&loc.path)
+                .to_string_lossy()
+                .into_owned();
+            items.push(Item {
+                path: shown,
+                at: Some((loc.line + 1, col)),
+                detail: format!(
+                    "{}: {}",
+                    loc.line + 1,
+                    text.trim().chars().take(100).collect::<String>()
+                ),
+            });
+        }
+        self.palette = None;
+        let mut f = Finder::new(Mode::References, root);
+        f.all = items;
+        f.busy = false;
+        f.narrow_all();
+        self.finder = Some(f);
+    }
+
+    /// The outline of a file: every named thing in it, to jump to.
+    pub(super) fn open_symbols_picker(
+        &mut self,
+        file: &Path,
+        symbols: &[mahzenterm_lsp::Symbol],
+        lines: &[String],
+    ) {
+        let items = symbols
+            .iter()
+            .map(|s| Item {
+                path: s.name.clone(),
+                at: Some((
+                    s.line + 1,
+                    mahzenterm_lsp::char_col(lines.get(s.line).map_or("", String::as_str), s.col)
+                        + 1,
+                )),
+                detail: if s.container.is_empty() {
+                    s.kind.to_owned()
+                } else {
+                    format!("{} in {}", s.kind, s.container)
+                },
+            })
+            .collect();
+        self.palette = None;
+        let mut f = Finder::new(
+            Mode::Symbols,
+            file.parent().map(Path::to_path_buf).unwrap_or_default(),
+        );
+        f.all = items;
+        f.file = Some(file.to_path_buf());
+        f.busy = false;
+        f.narrow_all();
+        self.finder = Some(f);
+    }
+
+    /// The "Run" picker for the current project (and the file being edited).
+    pub(super) fn open_run_picker(&mut self) {
+        let file = self
+            .focused_editor_key()
+            .and_then(|k| self.editors.get(&k))
+            .and_then(|p| p.state.buffer.path().map(Path::to_path_buf));
+        let root = self
+            .project
+            .as_ref()
+            .map(|p| p.root.clone())
+            .or_else(|| file.as_deref().map(crate::project::root_of))
+            .or_else(|| self.focused_cwd().map(|d| crate::project::root_of(&d)));
+        let Some(root) = root else {
+            self.problem = Some("open a project or a file first".into());
+            return;
+        };
+        let runs = crate::project::run_commands(&root, file.as_deref());
+        if runs.is_empty() {
+            self.problem = Some(format!(
+                "nothing to run in {}: no Cargo.toml, package.json, go.mod, Makefile ... found",
+                root.display()
+            ));
+            return;
+        }
+        self.palette = None;
+        let mut f = Finder::new(Mode::Run, root);
+        f.index = Some(runs.iter().map(|r| r.title.clone()).collect());
+        f.runs = runs;
+        f.busy = false;
+        f.rank_files();
+        self.finder = Some(f);
+    }
+
+    /// Start `cmd` in a pane below the focused one; the pane stays after it ends, so the output can be read.
+    pub(super) fn run_in_pane(&mut self, cmd: &crate::project::RunCommand) {
+        let (program, args) = crate::project::in_terminal(cmd);
+        self.split_with_axis(
+            mahzenterm_core::workspace::Axis::Vertical,
+            mahzenterm_core::workspace::PaneKind::Terminal {
+                cwd: Some(cmd.cwd.clone()),
+                shell: Some(program),
+                args,
+            },
+        );
     }
 
     /// Start a text search for the current query (after a pause; older searches are dropped).
@@ -213,7 +411,8 @@ impl Shell {
                 self.finder = None;
                 return Task::none();
             }
-            Key::Named(Named::Enter) => return self.finder_open(None),
+            // Ctrl+Enter opens the file beside the current pane instead of in a tab.
+            Key::Named(Named::Enter) => return self.finder_open(None, modifiers.control()),
             Key::Named(Named::ArrowUp) if n > 0 => f.selected = (f.selected + n - 1) % n,
             Key::Named(Named::ArrowDown) if n > 0 => f.selected = (f.selected + 1) % n,
             Key::Named(Named::Backspace) => changed = f.query.pop().is_some(),
@@ -238,7 +437,7 @@ impl Shell {
             return Task::none();
         }
         match f.mode {
-            Mode::Files => {
+            Mode::Files | Mode::Projects | Mode::Run | Mode::References | Mode::Symbols => {
                 f.rank_files();
                 Task::none()
             }
@@ -247,7 +446,7 @@ impl Shell {
     }
 
     /// Open the chosen (or given) row in the editor and close the overlay.
-    pub(super) fn finder_open(&mut self, row: Option<usize>) -> Task<Message> {
+    pub(super) fn finder_open(&mut self, row: Option<usize>, side: bool) -> Task<Message> {
         let Some(f) = self.finder.take() else {
             return Task::none();
         };
@@ -255,8 +454,33 @@ impl Shell {
             self.finder = Some(f);
             return Task::none();
         };
+        match f.mode {
+            Mode::Projects => {
+                let root = PathBuf::from(&item.path);
+                self.open_project(&root);
+                return Task::none();
+            }
+            Mode::Run => {
+                let title = item.path.clone();
+                if let Some(cmd) = f.runs.iter().find(|r| r.title == title).cloned() {
+                    self.run_in_pane(&cmd);
+                }
+                return Task::none();
+            }
+            Mode::Symbols => {
+                if let Some(file) = f.file.clone() {
+                    self.open_editor_file(&file, item.at);
+                }
+                return Task::none();
+            }
+            Mode::References | Mode::Files | Mode::Text => {}
+        }
         let path = f.root.join(&item.path);
-        self.open_editor_file(&path, item.at);
+        if side {
+            self.open_file_side(&path, item.at);
+        } else {
+            self.open_editor_file(&path, item.at);
+        }
         Task::none()
     }
 
@@ -265,10 +489,18 @@ impl Shell {
         let title = match f.mode {
             Mode::Files => "GO TO FILE",
             Mode::Text => "FIND IN FILES",
+            Mode::Projects => "OPEN PROJECT",
+            Mode::Run => "RUN",
+            Mode::References => "USES",
+            Mode::Symbols => "SYMBOLS",
         };
         let placeholder = match f.mode {
             Mode::Files => "File name...",
             Mode::Text => "Text to find...",
+            Mode::Projects => "Project name or folder...",
+            Mode::Run => "What to run...",
+            Mode::References => "Narrow the list...",
+            Mode::Symbols => "Symbol name...",
         };
         let query = if f.query.is_empty() {
             row![
@@ -449,7 +681,7 @@ mod tests {
         s.on_finder_hits(g, Some(hits));
         let f = s.finder.as_ref().unwrap();
         assert_eq!(f.items[0].at, Some((2, 5)));
-        let _ = s.finder_open(None);
+        let _ = s.finder_open(None, false);
         let tab = s.window.active_tab();
         assert!(super::super::editor_pane::path_of(&tab.pane(tab.focus).unwrap().kind).is_some());
         // Bad patterns show a message instead of results.

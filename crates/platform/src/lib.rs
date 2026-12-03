@@ -344,3 +344,83 @@ mod ensure_dir_tests {
         std::fs::remove_dir(&dir).unwrap();
     }
 }
+
+/// Folders where command line tools usually live but a program started from the desktop (Finder, a launcher) does not
+/// look: it gets a bare `PATH` (`/usr/bin:/bin`), so Homebrew's `ffmpeg` or `pdftoppm` seem to be missing.
+const TOOL_DIRS: &[&str] = &[
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+    "/usr/local/sbin",
+    "/opt/local/bin",
+    "/snap/bin",
+];
+
+/// `path` with the usual tool folders added at the end (only those that exist and are not there yet). Pure: the folders
+/// are checked through `exists`, `home` gives `~/.cargo/bin` and `~/.local/bin`.
+pub fn path_with_tool_dirs(
+    path: Option<&std::ffi::OsStr>,
+    home: Option<&std::path::Path>,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> std::ffi::OsString {
+    let mut dirs: Vec<std::path::PathBuf> = path
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+    let extra = TOOL_DIRS.iter().map(std::path::PathBuf::from).chain(
+        home.into_iter()
+            .flat_map(|h| [h.join(".cargo/bin"), h.join(".local/bin")]),
+    );
+    for d in extra {
+        if !dirs.contains(&d) && exists(&d) {
+            dirs.push(d);
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
+/// Add the usual tool folders to this process's `PATH`, so everything it starts (terminals, `tf`, ffmpeg, poppler)
+/// finds what the user installed. Call once at the start, before other threads run.
+pub fn add_tool_dirs_to_path() {
+    let new = path_with_tool_dirs(
+        std::env::var_os("PATH").as_deref(),
+        home_dir().as_deref(),
+        |d| d.is_dir(),
+    );
+    if !new.is_empty() {
+        std::env::set_var("PATH", new);
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use std::path::Path;
+
+    #[test]
+    fn tool_folders_are_added_once_and_only_when_they_exist() {
+        let exists = |d: &Path| {
+            d == Path::new("/opt/homebrew/bin")
+                || d == Path::new("/usr/local/bin")
+                || d == Path::new("/home/me/.cargo/bin")
+        };
+        let out = super::path_with_tool_dirs(
+            Some(std::ffi::OsStr::new("/usr/bin:/bin:/usr/local/bin")),
+            Some(Path::new("/home/me")),
+            exists,
+        );
+        let dirs: Vec<_> = std::env::split_paths(&out).collect();
+        assert_eq!(
+            dirs,
+            [
+                Path::new("/usr/bin"),
+                Path::new("/bin"),
+                Path::new("/usr/local/bin"),
+                Path::new("/opt/homebrew/bin"),
+                Path::new("/home/me/.cargo/bin")
+            ],
+            "existing ones appended in order, nothing twice, missing ones left out"
+        );
+        // An empty PATH still gets the ones that exist.
+        let from_nothing = super::path_with_tool_dirs(None, None, exists);
+        assert_eq!(std::env::split_paths(&from_nothing).count(), 2);
+    }
+}

@@ -49,6 +49,7 @@ mod keys_panel;
 mod kube_panel;
 mod lsp;
 mod profiles;
+mod project_panel;
 mod sessions_card;
 mod store_panel;
 mod surface;
@@ -378,6 +379,10 @@ pub struct Shell {
     lsp_docs: HashMap<PaneKey, lsp::Doc>,
     lsp_pending: HashMap<(String, i64), (PaneKey, lsp::Ask)>,
     rename_pending: HashMap<PaneKey, lsp::PendingRename>,
+    /// The folder being worked in (project): explorer root, finder root, where new terminals start.
+    project: Option<crate::project::Project>,
+    /// Languages whose "install a language server" hint was already shown.
+    lsp_hinted: std::collections::HashSet<String>,
     lsp_tx: mpsc::UnboundedSender<mahzenterm_lsp::Event>,
     lsp_rx: lsp::EventRx,
     git_panel: Option<mahzenterm_git::Panel>,
@@ -742,6 +747,15 @@ impl Shell {
     /// Application entry: the shell plus the task that maximizes the window when configured.
     pub fn boot() -> (Self, Task<Message>) {
         let mut shell = Self::new();
+        // The project of the last session comes back; a folder or file on the command line (`mahzenterm .`,
+        // `mahzenterm src/main.rs`) wins over it.
+        shell.restore_project();
+        if let Some(arg) = std::env::args_os()
+            .skip(1)
+            .find(|a| !a.to_string_lossy().starts_with('-'))
+        {
+            shell.open_from_argument(std::path::Path::new(&arg));
+        }
         let (id, open) = window::open(window::Settings {
             size: INITIAL_SIZE,
             min_size: Some(Size::new(520.0, 320.0)),
@@ -954,6 +968,8 @@ impl Shell {
             lsp_docs: HashMap::new(),
             lsp_pending: HashMap::new(),
             rename_pending: HashMap::new(),
+            project: None,
+            lsp_hinted: std::collections::HashSet::new(),
             lsp_tx,
             lsp_rx: Arc::new(Mutex::new(Some(lsp_rx))),
             git_panel: None,
@@ -1099,7 +1115,7 @@ impl Shell {
 
     fn new_terminal_kind(&self) -> PaneKind {
         PaneKind::Terminal {
-            cwd: self.focused_cwd(),
+            cwd: self.terminal_start_dir(),
             shell: None,
             args: Vec::new(),
         }
@@ -1160,6 +1176,7 @@ impl Shell {
             "tabs.multiple" => self.window.tabs.len() > 1,
             "panes.multiple" => tab.pane_ids().len() > 1,
             "pane.zoomed" => tab.zoomed.is_some(),
+            "editor.focused" => self.editor_key_of(self.focused_key()),
             n => {
                 if let Some(k) = n.strip_prefix("panes.count_ge_") {
                     return k.parse::<usize>().is_ok_and(|k| tab.pane_ids().len() >= k);
@@ -1249,6 +1266,11 @@ impl Shell {
             theme: Some(self.theme_id.clone()),
             font_size: Some(self.font_size),
             recent: self.state.recent.clone(),
+            recent_projects: self.state.recent_projects.clone(),
+            project: self
+                .project
+                .as_ref()
+                .map(|p| p.root.to_string_lossy().into_owned()),
             window: Some(window),
             usage_visible: Some(self.usage.visible),
             usage_pos: self.usage.pos.map(|(x, y)| [x, y]),
@@ -1557,6 +1579,11 @@ impl Shell {
             id::PALETTE_OPEN => self.open_palette(),
             id::WIDGETS_PICK => self.open_palette_with("Widgets: "),
             id::KEYS_EDIT => self.open_keys_panel(),
+            id::PROJECT_OPEN => self.open_project_picker(),
+            id::PROJECT_CLOSE => self.close_project(),
+            id::PROJECT_RUN => self.open_run_picker(),
+            id::EDITOR_SPLIT_RIGHT => self.split_editor(Axis::Horizontal),
+            id::EDITOR_SPLIT_DOWN => self.split_editor(Axis::Vertical),
             id::BROWSER_OPEN => self.open_browser(false),
             id::BROWSER_TEXT => self.open_browser(true),
             mahzenterm_git::id::PANEL => return self.open_git_panel(),
@@ -1748,6 +1775,9 @@ impl Shell {
         }
         if let Some(t) = self.surface_window_title(id) {
             return t;
+        }
+        if let Some(name) = self.project_name() {
+            return format!("{name} - {}", mahzenterm_core::NAME);
         }
         match self.focused_runtime() {
             Some(rt) if !rt.title.is_empty() => format!("{} - {}", rt.title, mahzenterm_core::NAME),
@@ -1959,7 +1989,7 @@ impl Shell {
             Message::DockerClose => self.docker_panel = None,
             Message::FinderIndex(root, idx) => return self.on_finder_index(&root, idx),
             Message::FinderHits(g, r) => self.on_finder_hits(g, r),
-            Message::FinderRow(i) => return self.finder_open(Some(i)),
+            Message::FinderRow(i) => return self.finder_open(Some(i), false),
             Message::FinderClose => self.finder = None,
             Message::WidgetData(w, card) => return self.on_widget_data(w, *card),
             Message::WidgetTick => {}
@@ -2826,7 +2856,10 @@ pub(super) mod tests {
     use std::path::Path;
 
     pub(super) fn shell() -> Shell {
-        Shell::with_config(Config::default())
+        let mut s = Shell::with_config(Config::default());
+        // Tests never start whatever language server happens to be installed on the machine.
+        s.lsp_settings.auto = false;
+        s
     }
 
     fn panes(s: &Shell) -> usize {
@@ -3031,8 +3064,10 @@ pub(super) mod tests {
             PaneKind::Terminal { args, .. } => args.clone(),
             PaneKind::Panel { .. } => Vec::new(),
         };
-        assert_eq!(args[0], "view");
-        assert!(args[1].ends_with("a.docx"));
+        // `--hold`: an error stays on screen instead of vanishing with the pane.
+        assert_eq!(args[0], "--hold");
+        assert_eq!(args[1], "view");
+        assert!(args[2].ends_with("a.docx"));
         assert!(!s.explorer_focus, "focus goes to the preview");
     }
 
@@ -3112,8 +3147,8 @@ pub(super) mod tests {
             let PaneKind::Terminal { args, .. } = &tab.pane(tab.focus).unwrap().kind else {
                 panic!("a terminal pane")
             };
-            assert_eq!(args[0], "play", "{name}");
-            assert!(args[1].ends_with(name));
+            assert_eq!(args[..2], ["--hold", "play"], "{name}");
+            assert!(args[2].ends_with(name));
         }
     }
 
@@ -3131,11 +3166,11 @@ pub(super) mod tests {
             panic!("a terminal pane")
         };
         assert_eq!(
-            &args[..2],
-            ["img", "--wait"],
+            &args[..3],
+            ["--hold", "img", "--wait"],
             "the extension is matched in any case"
         );
-        assert!(args[2].ends_with("Photo.JPG"));
+        assert!(args[3].ends_with("Photo.JPG"));
     }
 
     #[test]
@@ -3154,7 +3189,7 @@ pub(super) mod tests {
             let PaneKind::Terminal { args, .. } = &tab.pane(tab.focus).unwrap().kind else {
                 panic!("a terminal pane")
             };
-            seen.push((args[0].clone(), args.last().unwrap().clone()));
+            seen.push((args[1].clone(), args.last().unwrap().clone()));
             s.explorer_focus = true;
             let down = keyboard::Key::Named(keyboard::key::Named::ArrowDown);
             let _ = s.explorer_key(&down, keyboard::Modifiers::empty(), None);
@@ -3476,7 +3511,10 @@ pub(super) mod tests {
         assert!(env.contains(&("AWS_PROFILE".into(), "work".into())));
         assert!(env
             .iter()
-            .any(|(k, v)| k == "KUBECONFIG" && v.ends_with("/.kube/work") && !v.starts_with('~')));
+            // Windows joins with a backslash in front of `.kube`: compare with one kind of separator.
+            .any(|(k, v)| k == "KUBECONFIG"
+                && v.replace('\\', "/").ends_with("/.kube/work")
+                && !v.starts_with('~')));
         // A cleared profile means a plain environment; a profile that vanished on reload is dropped.
         let _ = s.run_command(mahzenterm_config_switcher::id::CLEAR);
         assert!(s.active_profile.is_none() && s.profile_env().is_empty());

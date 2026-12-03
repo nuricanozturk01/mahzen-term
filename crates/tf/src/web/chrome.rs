@@ -80,7 +80,8 @@ pub fn args(profile: &Path, width: u32, height: u32) -> Vec<String> {
         "--deny-permission-prompts".into(),
         // A person drives this browser: it should not announce itself as an automated one (`navigator.webdriver`).
         "--disable-blink-features=AutomationControlled".into(),
-        "--mute-audio".into(),
+        // Pages may play sound (YouTube, music): it goes to the system audio output like in any browser.
+        "--autoplay-policy=document-user-activation-required".into(),
         "--password-store=basic".into(),
         "--use-mock-keychain".into(),
         format!("--window-size={width},{height}"),

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use iced::widget::{container, text};
 use iced::{clipboard, Element, Length, Padding, Rectangle, Task};
-use mahzenterm_core::workspace::PaneKind;
+use mahzenterm_core::workspace::{Axis, PaneKind};
 use mahzenterm_editor::{Buffer, EditorPane, EditorState, Effect, Msg, SavedStamp};
 
 use super::{commands, Message, PaneKey, Shell};
@@ -52,12 +52,12 @@ pub fn better_viewed(path: &Path) -> bool {
 }
 
 impl Shell {
-    fn editor_key_of(&self, key: PaneKey) -> bool {
+    pub(super) fn editor_key_of(&self, key: PaneKey) -> bool {
         self.editors.contains_key(&key)
     }
 
     /// The editor pane that has the keyboard, if the focused pane is one.
-    fn focused_editor_key(&self) -> Option<PaneKey> {
+    pub(super) fn focused_editor_key(&self) -> Option<PaneKey> {
         let key = self.focused_key();
         self.editor_key_of(key).then_some(key)
     }
@@ -93,6 +93,100 @@ impl Shell {
             self.editor_goto.insert(key, g);
         }
         self.state_dirty = true;
+    }
+
+    /// Show a file in a pane beside the focused one (`axis`: Horizontal puts it to the right, Vertical below), like
+    /// splitting a terminal. A file that already has a pane in this tab is brought forward instead, unless
+    /// `duplicate` asks for a second view of it (split editor).
+    pub(super) fn open_editor_file_side(
+        &mut self,
+        path: &Path,
+        goto: Option<(usize, usize)>,
+        axis: Axis,
+        duplicate: bool,
+    ) {
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let here = self.window.active_tab();
+        let existing = here.pane_ids().into_iter().find(|p| {
+            here.pane(*p).and_then(|pn| path_of(&pn.kind)).as_deref() == Some(path.as_path())
+        });
+        let key = match (existing, duplicate) {
+            (Some(p), false) => {
+                let key = (here.id, p);
+                self.focus_pane_key(key);
+                key
+            }
+            _ => {
+                self.split_with_axis(axis, kind_for(&path));
+                self.focused_key()
+            }
+        };
+        if let (Some((l, c)), Some(p)) = (goto, self.editors.get_mut(&key)) {
+            p.state.goto(l, c);
+        } else if let Some(g) = goto {
+            self.editor_goto.insert(key, g);
+        }
+        self.state_dirty = true;
+    }
+
+    /// Open `path` beside the focused pane: in the built-in editor when it is a text file, else in its viewer.
+    pub(super) fn open_file_side(&mut self, path: &Path, goto: Option<(usize, usize)>) {
+        if path.is_file() && self.editor_pref.is_none() && !better_viewed(path) {
+            self.open_editor_file_side(path, goto, Axis::Horizontal, false);
+        } else if path.is_file() {
+            // Documents, images and media already open in a split of their own.
+            self.preview(path);
+        }
+    }
+
+    /// `editor.split_right` / `editor.split_down`: a second view of the focused editor's file beside it.
+    pub(super) fn split_editor(&mut self, axis: Axis) {
+        let Some(key) = self.focused_editor_key() else {
+            self.problem = Some("focus an editor pane first, then split it".into());
+            return;
+        };
+        let Some(p) = self.editors.get(&key) else {
+            self.problem = Some("the file is still loading".into());
+            return;
+        };
+        let Some(path) = p.state.buffer.path().map(Path::to_path_buf) else {
+            self.problem = Some("save the file first, then split it".into());
+            return;
+        };
+        let (line, col) = p.state.buffer.line_col(p.state.buffer.cursor());
+        let unsaved = p.state.buffer.is_dirty();
+        self.open_editor_file_side(&path, Some((line + 1, col + 1)), axis, true);
+        if unsaved {
+            // Each view has its own text: the new one is read from disk, so it lacks the changes not yet saved.
+            self.problem = Some(
+                "the new view shows the saved file; save to see your latest changes in it".into(),
+            );
+        }
+    }
+
+    /// After a save: the other panes that show the same file (and have no changes of their own) read it again.
+    fn refresh_other_views(&mut self, saved: PaneKey, path: &Path) {
+        let want = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let others: Vec<PaneKey> = self
+            .editors
+            .iter()
+            .filter(|(k, p)| {
+                **k != saved
+                    && !p.state.buffer.is_dirty()
+                    && p.state
+                        .buffer
+                        .path()
+                        .is_some_and(|b| std::fs::canonicalize(b).is_ok_and(|c| c == want))
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        for k in others {
+            // Dropping the buffer makes the next pass read the file again (cursor and scroll are put back).
+            if let Some(old) = self.editors.remove(&k) {
+                let (line, col) = old.state.buffer.line_col(old.state.buffer.cursor());
+                self.editor_goto.insert(k, (line + 1, col + 1));
+            }
+        }
     }
 
     /// Queue a background read for every editor pane that has no buffer yet (new panes and restored ones).
@@ -244,6 +338,18 @@ impl Shell {
                 self.lsp_request(key, super::lsp::Ask::Hover);
                 Task::none()
             }
+            Effect::Format => {
+                self.lsp_request(key, super::lsp::Ask::Format);
+                Task::none()
+            }
+            Effect::References => {
+                self.lsp_request(key, super::lsp::Ask::References);
+                Task::none()
+            }
+            Effect::Symbols => {
+                self.lsp_request(key, super::lsp::Ask::Symbols);
+                Task::none()
+            }
             Effect::SignatureHelp => {
                 self.lsp_request(key, super::lsp::Ask::Signature);
                 Task::none()
@@ -298,6 +404,7 @@ impl Shell {
         let Some(p) = self.editors.get_mut(&key) else {
             return;
         };
+        let mut refresh = false;
         match result {
             Ok(stamp) => {
                 p.state.buffer.finish_save(path, stamp);
@@ -306,6 +413,7 @@ impl Shell {
                 self.editor_conflict.remove(&key);
                 // The pane now shows (and restores) the file under its real name.
                 self.rename_editor_pane(key, path);
+                refresh = true;
             }
             Err(e) => {
                 if e.contains("changed on disk") {
@@ -318,6 +426,9 @@ impl Shell {
         }
         if let Some(p) = self.editors.get_mut(&key) {
             p.state.revision = p.state.revision.wrapping_add(1);
+        }
+        if refresh {
+            self.refresh_other_views(key, path);
         }
     }
 
@@ -468,6 +579,132 @@ mod tests {
         assert!(s.stop_close_for_unsaved(&[key]));
         assert!(!s.stop_close_for_unsaved(&[key]));
         assert!(s.editor_title(key, &file).starts_with('\u{25cf}'));
+    }
+
+    /// Load whatever editor panes are waiting for their file.
+    fn load_all(s: &mut Shell) {
+        s.queue_editor_loads();
+        while let Some((key, p)) = s.editor_queue.pop() {
+            let loaded = Arc::new(Mutex::new(Some(
+                Buffer::open(&p).map_err(|e| e.to_string()),
+            )));
+            s.on_editor_loaded(key, &loaded);
+        }
+    }
+
+    #[test]
+    fn two_files_open_side_by_side_in_one_tab_like_split_terminals() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.rs"), dir.path().join("b.rs"));
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        std::fs::write(&b, "fn b() {}\n").unwrap();
+        let mut s = super::super::tests::shell();
+        let tabs = s.window.tabs.len();
+        let first = load(&mut s, &a);
+        // `b` opens beside `a`: the same tab, now with two panes, and the new one has the focus.
+        s.open_file_side(&b, Some((1, 4)));
+        load_all(&mut s);
+        assert_eq!(s.window.tabs.len(), tabs + 1, "no new tab");
+        let tab = s.window.active_tab();
+        assert_eq!(tab.pane_ids().len(), 2);
+        let second = s.focused_key();
+        assert_ne!(first, second);
+        assert_eq!(s.editors[&first].state.buffer.text(), "fn a() {}\n");
+        assert_eq!(s.editors[&second].state.buffer.text(), "fn b() {}\n");
+        assert_eq!(
+            s.editors[&second]
+                .state
+                .buffer
+                .line_col(s.editors[&second].state.buffer.cursor()),
+            (0, 3),
+            "goto is honoured"
+        );
+        // Opening `a` to the side again brings its pane forward instead of making a third.
+        s.open_file_side(&a, None);
+        assert_eq!(s.window.active_tab().pane_ids().len(), 2);
+        assert_eq!(s.focused_key(), first);
+        // A file that is not text goes to its viewer, still beside.
+        let img = dir.path().join("p.png");
+        std::fs::write(&img, [0u8]).unwrap();
+        s.open_file_side(&img, None);
+        assert_eq!(s.window.active_tab().pane_ids().len(), 3);
+    }
+
+    #[test]
+    fn ctrl_enter_in_the_explorer_opens_the_selected_file_beside_the_editor() {
+        use iced::keyboard::{key::Named, Key, Modifiers};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+        let mut s = super::super::tests::shell();
+        let first = load(&mut s, &dir.path().join("a.txt"));
+        s.explorer = Some(mahzenterm_explorer::Explorer::new(dir.path().to_path_buf()));
+        s.explorer_focus = true;
+        // Select b.txt (the second row), then Ctrl+Enter.
+        let _ = s.explorer_key(&Key::Named(Named::ArrowDown), Modifiers::empty(), None);
+        assert!(s.explorer_key(&Key::Named(Named::Enter), Modifiers::CTRL, None));
+        load_all(&mut s);
+        assert_eq!(
+            s.window.active_tab().pane_ids().len(),
+            2,
+            "beside, not a new tab"
+        );
+        let second = s.focused_key();
+        assert_ne!(first, second);
+        assert_eq!(s.editors[&second].state.buffer.text(), "b\n");
+        // Other shortcuts with Ctrl still pass through to the app.
+        assert!(!s.explorer_key(&Key::Named(Named::ArrowDown), Modifiers::CTRL, None));
+    }
+
+    #[test]
+    fn splitting_an_editor_shows_the_same_file_twice_and_a_save_refreshes_the_other_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one\n").unwrap();
+        let mut s = super::super::tests::shell();
+        let left = load(&mut s, &file);
+        s.split_editor(Axis::Horizontal);
+        load_all(&mut s);
+        let right = s.focused_key();
+        assert_ne!(left, right);
+        assert_eq!(s.window.active_tab().pane_ids().len(), 2);
+        // Edit and save in the right view: the left one (no changes of its own) reads the new text.
+        s.editors.get_mut(&right).unwrap().state.type_text("X");
+        let stamp = s.editors[&right]
+            .state
+            .buffer
+            .prepare_save(None, false)
+            .unwrap()
+            .run()
+            .unwrap();
+        s.on_editor_saved(right, &file, Ok(stamp));
+        load_all(&mut s);
+        let text = s.editors[&right].state.buffer.text();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        assert_eq!(
+            s.editors[&left].state.buffer.text(),
+            text,
+            "the other view caught up"
+        );
+        assert!(!s.editors[&left].state.buffer.is_dirty());
+        // A view with unsaved changes of its own is left alone.
+        s.editors.get_mut(&left).unwrap().state.type_text("Y");
+        s.editors.get_mut(&right).unwrap().state.type_text("Z");
+        let stamp = s.editors[&right]
+            .state
+            .buffer
+            .prepare_save(None, false)
+            .unwrap()
+            .run()
+            .unwrap();
+        s.on_editor_saved(right, &file, Ok(stamp));
+        load_all(&mut s);
+        assert!(s.editors[&left].state.buffer.is_dirty());
+        assert!(s.editors[&left].state.buffer.text().contains('Y'));
+        // Without an editor focused, splitting says why.
+        let mut t = super::super::tests::shell();
+        t.split_editor(Axis::Horizontal);
+        assert!(t.problem.as_deref().unwrap().contains("editor pane"));
     }
 
     #[test]

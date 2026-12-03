@@ -5,6 +5,7 @@
 //! JSON-RPC over stdio. Everything a server sends is untrusted: message sizes are capped and unknown or malformed
 //! messages are ignored. Positions are converted between editor columns (characters) and LSP's UTF-16 units.
 
+pub mod defaults;
 pub mod proto;
 
 use std::collections::BTreeMap;
@@ -21,8 +22,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub use proto::{
-    apply_edits, parse_signature_help, parse_workspace_edit, FileEdit, Signature, TextEdit,
-    MAX_EDITS, MAX_EDIT_FILES,
+    apply_edits, parse_signature_help, parse_symbols, parse_text_edits, parse_workspace_edit,
+    FileEdit, Signature, Symbol, TextEdit, MAX_EDITS, MAX_EDIT_FILES,
 };
 pub use proto::{
     char_col, parse_completions, parse_hover, parse_locations, path_to_uri, plain_snippet,
@@ -35,11 +36,41 @@ pub mod id {
 }
 
 /// `[modules.lsp]` in the config.
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     /// Language name (as the editor shows it, e.g. `rust`) to the server command line.
     pub servers: BTreeMap<String, Server>,
+    /// Use the usual server of a language when it is installed and `servers` does not name one (default: yes).
+    /// Servers are only ever started, never installed. Languages listed in `disabled` are left out.
+    pub auto: bool,
+    /// Languages that get no language server at all.
+    pub disabled: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            servers: BTreeMap::new(),
+            auto: true,
+            disabled: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
+    /// The server for `lang`: the one the user named, else (with `auto`) the usual one that is installed.
+    pub fn server_for(&self, lang: &str, path_var: Option<&std::ffi::OsStr>) -> Option<Server> {
+        if self.disabled.iter().any(|d| d == lang) {
+            return None;
+        }
+        if let Some(s) = self.servers.get(lang) {
+            return Some(s.clone());
+        }
+        self.auto
+            .then(|| defaults::detect(lang, path_var))
+            .flatten()
+    }
 }
 
 /// One configured server.
@@ -67,7 +98,7 @@ pub enum Event {
         path: String,
         diags: Vec<Diag>,
     },
-    /// The answer to a request (`definition`, `hover`, `completion`, `signatureHelp` or `rename`); the caller knows which one it asked.
+    /// The answer to a request (`definition`, `hover`, `completion`, `signatureHelp`, `rename`, `formatting`, ...); the caller knows which one it asked.
     Response {
         lang: String,
         request: i64,
@@ -164,7 +195,7 @@ impl Client {
     pub fn did_open(&self, path: &Path, text: &str) {
         self.notify(
             "textDocument/didOpen",
-            proto::did_open(path, &self.lang, text),
+            proto::did_open(path, &defaults::language_id(&self.lang, path), text),
         );
     }
 
@@ -214,6 +245,31 @@ impl Client {
         self.request("textDocument/rename", params)
     }
 
+    /// Ask for the changes that format the whole file. Returns the request id echoed in the event.
+    pub fn formatting(&self, path: &Path, tab_size: usize, insert_spaces: bool) -> i64 {
+        self.request(
+            "textDocument/formatting",
+            json!({"textDocument": {"uri": path_to_uri(path)},
+                   "options": {"tabSize": tab_size, "insertSpaces": insert_spaces,
+                               "trimTrailingWhitespace": true, "insertFinalNewline": true}}),
+        )
+    }
+
+    /// Ask where the symbol at a position is used (declaration included). Returns the request id.
+    pub fn references(&self, path: &Path, line: usize, utf16: usize) -> i64 {
+        let mut params = proto::position_params(path, line, utf16);
+        params["context"] = json!({"includeDeclaration": true});
+        self.request("textDocument/references", params)
+    }
+
+    /// Ask for the outline of a file (functions, types, fields). Returns the request id.
+    pub fn document_symbols(&self, path: &Path) -> i64 {
+        self.request(
+            "textDocument/documentSymbol",
+            json!({"textDocument": {"uri": path_to_uri(path)}}),
+        )
+    }
+
     /// Ask for the definition at a 0-based line and UTF-16 column. Returns the request id echoed in the event.
     pub fn definition(&self, path: &Path, line: usize, utf16: usize) -> i64 {
         self.request(
@@ -258,6 +314,37 @@ impl Module for LspModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_detection_is_on_unless_a_language_is_named_or_disabled() {
+        let dir = std::env::temp_dir().join(format!("mz-lsp-auto-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("gopls"), "").unwrap();
+        let path = std::env::join_paths([&dir]).unwrap();
+        let mut s = Settings::default();
+        assert!(s.auto);
+        assert_eq!(s.server_for("go", Some(&path)).unwrap().command, "gopls");
+        assert!(s.server_for("rust", Some(&path)).is_none());
+        // A named server wins over detection, whatever is installed.
+        s.servers.insert(
+            "go".into(),
+            Server {
+                command: "mine".into(),
+                args: vec![],
+            },
+        );
+        assert_eq!(s.server_for("go", Some(&path)).unwrap().command, "mine");
+        s.servers.clear();
+        s.disabled.push("go".into());
+        assert!(s.server_for("go", Some(&path)).is_none());
+        s.disabled.clear();
+        s.auto = false;
+        assert!(s.server_for("go", Some(&path)).is_none());
+        // The config file can say so.
+        let c: Settings = serde_json::from_str(r#"{"auto":false,"disabled":["python"]}"#).unwrap();
+        assert!(!c.auto && c.disabled == ["python"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn settings_are_strict_and_commands_are_checked() {
@@ -482,6 +569,37 @@ while True:
             "{renamed}"
         );
         assert!(renamed.contains("{sum} {more}"), "{renamed}");
+        // The outline, the uses of a function and formatting.
+        let id = client.document_symbols(&file);
+        let symbols = parse_symbols(&answer(&mut rx, id).expect("symbols answer"));
+        assert!(
+            symbols
+                .iter()
+                .any(|s| s.name == "add_numbers" && s.kind == "function"),
+            "{symbols:?}"
+        );
+        let id = client.references(&file, 0, 4);
+        let uses = parse_locations(&answer(&mut rx, id).expect("references answer"));
+        assert!(uses.len() >= 3, "the definition and two calls: {uses:?}");
+        let ugly = "fn   messy( a:i32 ){ let x=a ;}\n";
+        client.did_change(&file, 2, ugly);
+        let mut edits = Vec::new();
+        for _ in 0..20 {
+            let id = client.formatting(&file, 4, true);
+            if let Some(r) = answer(&mut rx, id) {
+                edits = parse_text_edits(&r).unwrap_or_default();
+                if !edits.is_empty() {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        assert!(
+            !edits.is_empty(),
+            "rustfmt through rust-analyzer gave no edits"
+        );
+        let formatted = apply_edits(ugly, &edits).unwrap();
+        assert!(formatted.starts_with("fn messy(a: i32) {"), "{formatted}");
         drop(client);
         let _ = std::fs::remove_dir_all(&dir);
     }

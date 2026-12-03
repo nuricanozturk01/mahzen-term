@@ -121,23 +121,33 @@ mod tests {
         let mut rx = spawn(Loader::new(path.clone(), None));
         std::thread::sleep(Duration::from_millis(400));
         std::fs::write(&path, "[terminal]\nfont_size = 19.0\n").unwrap();
-        let (cfg, problem) = recv(&mut rx);
+        // File watchers differ: macOS may first report the earlier write (still 14.0), so wait for the one wanted.
+        let (cfg, problem) = recv_until(&mut rx, |cfg, _| cfg.terminal.font_size == 19.0);
         assert_eq!(cfg.terminal.font_size, 19.0);
         assert_eq!(problem, None);
 
         std::fs::write(&path, "[terminal]\nfont_size = nope\n").unwrap();
-        let (cfg, problem) = recv(&mut rx);
+        let (cfg, problem) = recv_until(&mut rx, |_, problem| problem.is_some());
         assert_eq!(cfg.terminal.font_size, 19.0, "last valid value stays");
         assert!(problem.unwrap().contains("config.toml:2"));
     }
 
-    fn recv(rx: &mut mpsc::UnboundedReceiver<Reload>) -> Reload {
-        let end = std::time::Instant::now() + Duration::from_secs(10);
+    /// Reloads as they come, until one satisfies `want` (a watcher may report one change several times, or late).
+    fn recv_until(
+        rx: &mut mpsc::UnboundedReceiver<Reload>,
+        want: impl Fn(&Config, &Option<String>) -> bool,
+    ) -> Reload {
+        let end = std::time::Instant::now() + Duration::from_secs(20);
         loop {
-            if let Ok(item) = rx.try_recv() {
-                return item;
+            while let Ok(item) = rx.try_recv() {
+                if want(&item.0, &item.1) {
+                    return item;
+                }
             }
-            assert!(std::time::Instant::now() < end, "no reload arrived");
+            assert!(
+                std::time::Instant::now() < end,
+                "no matching reload arrived"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
     }

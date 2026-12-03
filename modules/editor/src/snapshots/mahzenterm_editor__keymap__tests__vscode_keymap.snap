@@ -2,7 +2,7 @@
 source: modules/editor/src/keymap.rs
 expression: "Keymap::vscode().listing()"
 ---
-version 2
+version 3
 Backspace -> editor.backspace
 Delete -> editor.delete
 Down -> editor.cursor_down
@@ -10,12 +10,15 @@ End -> editor.cursor_line_end
 Enter -> editor.newline
 F12 -> editor.goto_definition
 F2 -> editor.rename
+F8 -> editor.next_problem
 Home -> editor.cursor_line_start
 Left -> editor.cursor_left
 Right -> editor.cursor_right
 Up -> editor.cursor_up
 Shift+Down -> editor.select_down
 Shift+End -> editor.select_line_end
+Shift+F12 -> editor.references
+Shift+F8 -> editor.prev_problem
 Shift+Home -> editor.select_line_start
 Shift+Left -> editor.select_left
 Shift+Right -> editor.select_right
@@ -23,6 +26,7 @@ Shift+Up -> editor.select_up
 Alt+Down -> editor.move_line_down
 Alt+Up -> editor.move_line_up
 Alt+Shift+Down -> editor.duplicate_line_down
+Alt+Shift+F -> editor.format
 Alt+Shift+Up -> editor.duplicate_line_up
 Ctrl+/ -> editor.toggle_comment
 Ctrl+A -> editor.select_all
@@ -46,6 +50,7 @@ Ctrl+Shift+End -> editor.select_doc_end
 Ctrl+Shift+Home -> editor.select_doc_start
 Ctrl+Shift+K -> editor.delete_line
 Ctrl+Shift+Left -> editor.select_word_left
+Ctrl+Shift+O -> editor.symbols
 Ctrl+Shift+Right -> editor.select_word_right
 Ctrl+Shift+S -> editor.save_as
 Ctrl+Shift+Space -> editor.signature_help

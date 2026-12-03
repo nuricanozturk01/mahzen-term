@@ -6,6 +6,7 @@ use mahzenterm_core::syntax;
 
 use crate::keymap::{apply, Applied, Keymap};
 use crate::search::{Match, SearchOptions};
+use crate::smart::{self, Indent, Typed};
 use crate::Buffer;
 
 /// Spaces a Tab key inserts (VS Code's default).
@@ -73,6 +74,12 @@ pub enum Effect {
     Suggest,
     /// Ask which call is being typed (signature help).
     SignatureHelp,
+    /// Format the whole file (language server).
+    Format,
+    /// Where the symbol under the cursor is used.
+    References,
+    /// The outline of the file.
+    Symbols,
     /// Rename the symbol under the cursor to this name (typed in the prompt).
     Rename(String),
     /// The answer to a [`Mode::Confirm`] question.
@@ -171,6 +178,8 @@ pub struct EditorState {
     pub buffer: Buffer,
     pub keymap: Keymap,
     pub lang: &'static str,
+    /// How one level of indentation is written in this file (`.editorconfig`, else the language's habit).
+    pub indent: Indent,
     /// First visible line.
     pub scroll: usize,
     /// Lines that fit on screen (set by the view each frame).
@@ -200,14 +209,14 @@ impl EditorState {
     pub fn new(buffer: Buffer) -> Self {
         let lang = buffer
             .path()
-            .and_then(|p| p.extension())
-            .and_then(|e| e.to_str())
-            .and_then(|e| syntax::language_for_extension(&e.to_ascii_lowercase()))
+            .and_then(syntax::language_for_path)
             .unwrap_or("");
+        let indent = smart::indent_for(buffer.path(), lang);
         Self {
             buffer,
             keymap: Keymap::vscode(),
             lang,
+            indent,
             scroll: 0,
             rows: 30,
             mode: Mode::Edit,
@@ -419,7 +428,9 @@ impl EditorState {
     pub fn type_text(&mut self, text: &str) {
         match &mut self.mode {
             Mode::Edit => {
-                self.buffer.insert_str(text);
+                if !self.smart_type(text) {
+                    self.buffer.insert_str(text);
+                }
                 self.reveal();
                 self.key_seq = self.key_seq.wrapping_add(1);
                 self.after_typing(text);
@@ -454,6 +465,190 @@ impl EditorState {
                 self.touch();
             }
         }
+    }
+
+    fn single_cursor(&self) -> bool {
+        self.buffer.selections().len() == 1
+    }
+
+    /// The characters just before and just after the cursor on its line.
+    fn around_cursor(&self) -> (Option<char>, Option<char>) {
+        let c = self.buffer.cursor();
+        let (ls, le) = self.buffer.line_range(self.buffer.line_col(c).0);
+        let prev = (c > ls)
+            .then(|| self.buffer.slice(c - 1, c).chars().next())
+            .flatten();
+        let next = (c < le)
+            .then(|| self.buffer.slice(c, c + 1).chars().next())
+            .flatten();
+        (prev, next)
+    }
+
+    /// Tab: to the next indentation stop (a tab character for files that use tabs).
+    fn insert_indent(&mut self) {
+        if self.indent.tabs {
+            self.buffer.insert_str("\t");
+            return;
+        }
+        let (_, col) = self.buffer.line_col(self.buffer.cursor());
+        let size = self.indent.size.max(1);
+        self.buffer.insert_str(&" ".repeat(size - col % size));
+    }
+
+    /// Typing a bracket or quote: write its partner, step over a partner already there, or surround the selection.
+    /// Returns whether the character was handled (nothing more to insert).
+    fn smart_type(&mut self, text: &str) -> bool {
+        let mut chars = text.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            return false;
+        };
+        if !self.single_cursor() {
+            return false;
+        }
+        let (prev, next) = self.around_cursor();
+        let (a, b) = self.buffer.selections()[0].range();
+        match smart::on_type(c, prev, next, a != b, self.lang) {
+            Typed::Plain => {
+                // A closing bracket typed on an empty indented line steps back one level first.
+                let cur = self.buffer.cursor();
+                let (ls, _) = self.buffer.line_range(self.buffer.line_col(cur).0);
+                let before = self.buffer.slice(ls, cur);
+                if let Some(keep) = smart::dedent_for_closer(&before, c, &self.indent.unit()) {
+                    self.buffer.replace_range(ls + keep, cur, "");
+                }
+                false
+            }
+            Typed::Pair(close) => {
+                let cur = self.buffer.cursor();
+                self.buffer.insert_str(&format!("{c}{close}"));
+                self.buffer.set_selection(cur + 1, cur + 1);
+                true
+            }
+            Typed::StepOver => {
+                let cur = self.buffer.cursor();
+                self.buffer.set_selection(cur + 1, cur + 1);
+                true
+            }
+            Typed::Surround(close) => {
+                let inner = self.buffer.slice(a, b);
+                self.buffer
+                    .replace_range(a, b, &format!("{c}{inner}{close}"));
+                self.buffer.set_selection(a + 1, b + 1);
+                true
+            }
+        }
+    }
+
+    /// Enter: keep the indentation, add a level after an opening bracket (or `:` in Python and YAML), and split a
+    /// pair (`{|}`) into three lines.
+    fn smart_newline(&mut self) {
+        if !self.single_cursor() {
+            self.buffer.newline();
+            return;
+        }
+        let (a, b) = self.buffer.selections()[0].range();
+        let (line, _) = self.buffer.line_col(a);
+        let (ls, le) = self.buffer.line_range(line);
+        let before = self.buffer.slice(ls, a);
+        let after = self.buffer.slice(b.min(le).max(a), le);
+        let base: String = before
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let (text, cursor) =
+            smart::newline_text(&before, &after, &base, &self.indent.unit(), self.lang);
+        self.buffer.replace_range(a, b, &text);
+        self.buffer.set_selection(a + cursor, a + cursor);
+    }
+
+    /// Backspace inside an empty pair removes both; after nothing but spaces it goes back one indentation stop.
+    /// Returns whether it did something special (otherwise the plain backspace runs).
+    fn smart_backspace(&mut self) -> bool {
+        if !self.single_cursor() || !self.buffer.selections()[0].is_empty() {
+            return false;
+        }
+        let cur = self.buffer.cursor();
+        let (prev, next) = self.around_cursor();
+        if smart::removes_pair(prev, next) {
+            self.buffer.replace_range(cur - 1, cur + 1, "");
+            return true;
+        }
+        let (ls, _) = self.buffer.line_range(self.buffer.line_col(cur).0);
+        let before = self.buffer.slice(ls, cur);
+        let n = before.chars().count();
+        if !self.indent.tabs && n > 0 && before.chars().all(|c| c == ' ') {
+            let size = self.indent.size.max(1);
+            let back = if n.is_multiple_of(size) {
+                size
+            } else {
+                n % size
+            };
+            if back > 1 {
+                self.buffer.replace_range(cur - back, cur, "");
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The bracket under or just before the cursor and its partner, for the eye (both indexes in characters).
+    pub fn bracket_pair(&self) -> Option<(usize, usize)> {
+        const WINDOW: usize = 20_000;
+        let cur = self.buffer.cursor();
+        let total = self.buffer.len_chars();
+        let from = cur.saturating_sub(WINDOW);
+        let to = (cur + WINDOW).min(total);
+        let text: Vec<char> = self.buffer.slice(from, to).chars().collect();
+        for at in [cur, cur.wrapping_sub(1)] {
+            if at < from || at >= to {
+                continue;
+            }
+            if let Some(m) = smart::matching_bracket(&text, at - from, WINDOW) {
+                return Some((at, from + m));
+            }
+        }
+        None
+    }
+
+    /// F8 / Shift+F8: move the cursor to the next (previous) problem the language server reported, wrapping around.
+    pub fn goto_problem(&mut self, next: bool) {
+        if self.diagnostics.is_empty() {
+            self.notice = Some("no problems in this file".into());
+            self.touch();
+            return;
+        }
+        let (cl, cc) = self.buffer.line_col(self.buffer.cursor());
+        let mut at: Vec<(usize, usize, usize)> = self
+            .diagnostics
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.line, d.start_col, i))
+            .collect();
+        at.sort_unstable();
+        let target = if next {
+            at.iter()
+                .find(|(l, c, _)| (*l, *c) > (cl, cc))
+                .or_else(|| at.first())
+        } else {
+            at.iter()
+                .rev()
+                .find(|(l, c, _)| (*l, *c) < (cl, cc))
+                .or_else(|| at.last())
+        };
+        if let Some((l, c, i)) = target.copied() {
+            self.goto(l + 1, c + 1);
+            self.notice = Some(
+                self.diagnostics[i]
+                    .message
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(160)
+                    .collect(),
+            );
+        }
+        self.touch();
     }
 
     /// Decide, after a typed character, whether the language server should be asked for something.
@@ -648,8 +843,16 @@ impl EditorState {
         let out: Vec<String> = lines
             .iter()
             .map(|l| {
-                let n = l.chars().take(TAB_WIDTH).take_while(|c| *c == ' ').count();
-                l.chars().skip(n).collect()
+                // One level: a tab, or up to one indent width of spaces.
+                if l.starts_with('\t') {
+                    return l.chars().skip(1).collect::<String>();
+                }
+                let n = l
+                    .chars()
+                    .take(self.indent.size.max(1))
+                    .take_while(|c| *c == ' ')
+                    .count();
+                l.chars().skip(n).collect::<String>()
             })
             .collect();
         let (start, _) = self.buffer.line_range(first);
@@ -750,13 +953,14 @@ impl EditorState {
                     let (first, last) = self.buffer.primary_lines();
                     let (start, _) = self.buffer.line_range(first);
                     let (_, end) = self.buffer.line_range(last);
+                    let unit = self.indent.unit();
                     let block: Vec<String> = (first..=last)
                         .map(|l| self.buffer.line(l))
                         .map(|l| {
                             if l.is_empty() {
                                 l
                             } else {
-                                format!("{}{l}", " ".repeat(TAB_WIDTH))
+                                format!("{unit}{l}")
                             }
                         })
                         .collect();
@@ -764,8 +968,19 @@ impl EditorState {
                     self.buffer
                         .set_selection(start, self.buffer.line_range(last).1);
                 } else {
-                    self.buffer.insert_str(&" ".repeat(TAB_WIDTH));
+                    self.insert_indent();
                 }
+                self.reveal();
+                return Some(Effect::None);
+            }
+            ("enter", false, _, false) if matches!(self.mode, Mode::Edit) => {
+                self.smart_newline();
+                self.reveal();
+                return Some(Effect::None);
+            }
+            ("backspace", false, false, false)
+                if matches!(self.mode, Mode::Edit) && self.smart_backspace() =>
+            {
                 self.reveal();
                 return Some(Effect::None);
             }
@@ -880,6 +1095,13 @@ impl EditorState {
             "editor.suggest" => Effect::Suggest,
             "editor.hover" => Effect::Hover,
             "editor.signature_help" => Effect::SignatureHelp,
+            "editor.format" => Effect::Format,
+            "editor.references" => Effect::References,
+            "editor.symbols" => Effect::Symbols,
+            "editor.next_problem" | "editor.prev_problem" => {
+                self.goto_problem(cmd == "editor.next_problem");
+                Effect::None
+            }
             "editor.rename" => {
                 let (a, b) = self.name_bounds();
                 if a == b {
@@ -1093,6 +1315,7 @@ mod tests {
         let _ = &mut b;
         let mut s = EditorState::new(b);
         s.lang = syntax::language_for_extension(ext).unwrap_or("");
+        s.indent = smart::indent_for(None, s.lang);
         s
     }
 
@@ -1517,11 +1740,174 @@ mod tests {
     }
 
     #[test]
+    fn f8_walks_through_the_problems_and_wraps() {
+        let mut s = state("a\nbb\nccc\n", "rs");
+        press(&mut s, "F8");
+        assert!(s.notice.as_deref().unwrap().contains("no problems"));
+        let d = |line, col, m: &str| Diagnostic {
+            line,
+            start_col: col,
+            end_col: col + 1,
+            severity: Severity::Error,
+            message: m.into(),
+        };
+        s.diagnostics = vec![d(2, 1, "third"), d(0, 0, "first"), d(1, 1, "second\nmore")];
+        s.goto(1, 1); // on line 1 before everything
+        press(&mut s, "F8");
+        assert_eq!(
+            s.buffer.line_col(s.buffer.cursor()),
+            (1, 1),
+            "line 1 holds the problem after (0, 0)"
+        );
+        assert_eq!(
+            s.notice.as_deref(),
+            Some("second"),
+            "the first line of the message"
+        );
+        press(&mut s, "F8");
+        assert_eq!(s.buffer.line_col(s.buffer.cursor()), (2, 1));
+        press(&mut s, "F8");
+        assert_eq!(
+            s.buffer.line_col(s.buffer.cursor()),
+            (0, 0),
+            "wraps to the first"
+        );
+        press(&mut s, "Shift+F8");
+        assert_eq!(
+            s.buffer.line_col(s.buffer.cursor()),
+            (2, 1),
+            "backwards wraps to the last"
+        );
+        press(&mut s, "Shift+F8");
+        assert_eq!(s.buffer.line_col(s.buffer.cursor()), (1, 1));
+    }
+
+    #[test]
+    fn format_references_and_symbols_have_their_shortcuts() {
+        let mut s = state("x", "rs");
+        assert_eq!(press(&mut s, "Shift+Alt+F"), Some(Effect::Format));
+        assert_eq!(press(&mut s, "Shift+F12"), Some(Effect::References));
+        assert_eq!(press(&mut s, "Ctrl+Shift+O"), Some(Effect::Symbols));
+    }
+
+    #[test]
     fn signature_help_has_its_shortcut() {
         let mut s = state("f(", "rs");
         assert_eq!(
             press(&mut s, "Ctrl+Shift+Space"),
             Some(Effect::SignatureHelp)
         );
+    }
+
+    #[test]
+    fn typing_a_bracket_writes_its_partner_and_closing_steps_over_it() {
+        let mut s = state("", "rs");
+        typed(&mut s, "fn a(");
+        assert_eq!(s.buffer.text(), "fn a()");
+        typed(&mut s, "x)");
+        assert_eq!(
+            s.buffer.text(),
+            "fn a(x)",
+            "the typed ) stepped over the written one"
+        );
+        assert_eq!(s.buffer.cursor(), 7);
+        typed(&mut s, " {");
+        assert_eq!(s.buffer.text(), "fn a(x) {}");
+        // Backspace in the empty pair removes both.
+        let mut p = state("", "rs");
+        typed(&mut p, "[");
+        assert_eq!(p.buffer.text(), "[]");
+        press(&mut p, "Backspace");
+        assert_eq!(p.buffer.text(), "");
+        // Quotes: a pair after a space, an apostrophe after a word stays single, Rust lifetimes are left alone.
+        let mut q = state("", "py");
+        typed(&mut q, "x = \"");
+        assert_eq!(q.buffer.text(), "x = \"\"");
+        let mut r = state("", "py");
+        typed(&mut r, "don'");
+        assert_eq!(r.buffer.text(), "don'");
+        let mut l = state("", "rs");
+        typed(&mut l, "fn f<'");
+        assert_eq!(l.buffer.text(), "fn f<'");
+    }
+
+    #[test]
+    fn typing_a_bracket_over_a_selection_surrounds_it() {
+        let mut s = state("hello world", "rs");
+        s.buffer.set_selection(0, 5);
+        typed(&mut s, "(");
+        assert_eq!(s.buffer.text(), "(hello) world");
+        assert_eq!(
+            s.buffer.selected_text(),
+            "hello",
+            "the selection stays, so more brackets can follow"
+        );
+        typed(&mut s, "\"");
+        assert_eq!(s.buffer.text(), "(\"hello\") world");
+    }
+
+    #[test]
+    fn enter_indents_splits_pairs_and_python_colons() {
+        let mut s = state("", "rs");
+        typed(&mut s, "fn main() {");
+        press(&mut s, "Enter");
+        assert_eq!(s.buffer.text(), "fn main() {\n    \n}");
+        assert_eq!(
+            s.buffer.line_col(s.buffer.cursor()),
+            (1, 4),
+            "the cursor is on the indented middle line"
+        );
+        typed(&mut s, "x");
+        press(&mut s, "Enter");
+        assert_eq!(s.buffer.line(2), "    ", "the next line keeps the level");
+        // Typing the closing bracket on an empty indented line steps back a level.
+        typed(&mut s, "}");
+        assert_eq!(s.buffer.line(2), "}", "{}", s.buffer.text());
+        let mut p = state("", "py");
+        typed(&mut p, "def f():");
+        press(&mut p, "Enter");
+        assert_eq!(p.buffer.text(), "def f():\n    ");
+        // Two spaces for the web languages, a tab for Go.
+        let mut t = state("", "ts");
+        typed(&mut t, "if (a) {");
+        press(&mut t, "Enter");
+        assert_eq!(t.buffer.line(1), "  ");
+        let mut g = state("", "go");
+        typed(&mut g, "func f() {");
+        press(&mut g, "Enter");
+        assert_eq!(g.buffer.line(1), "\t");
+    }
+
+    #[test]
+    fn tab_and_shift_tab_follow_the_files_indentation() {
+        let mut s = state("a", "rs");
+        press(&mut s, "Tab");
+        assert_eq!(s.buffer.text(), "    a");
+        let mut g = state("", "go");
+        press(&mut g, "Tab");
+        assert_eq!(g.buffer.text(), "\t");
+        let mut j = state("x", "js");
+        j.goto(1, 1);
+        press(&mut j, "Tab");
+        assert_eq!(j.buffer.text(), "  x", "two spaces, to the next stop");
+        j.goto(1, 3);
+        press(&mut j, "Shift+Tab");
+        assert_eq!(j.buffer.text(), "x");
+        // Backspace in leading spaces goes back one level.
+        let mut b = state("        x", "rs");
+        b.goto(1, 9);
+        press(&mut b, "Backspace");
+        assert_eq!(b.buffer.text(), "    x");
+    }
+
+    #[test]
+    fn the_matching_bracket_is_found_at_or_before_the_cursor() {
+        let mut s = state("fn a(b: (u8, u8)) {}", "rs");
+        s.goto(1, 5); // just after `(`
+        assert_eq!(s.bracket_pair(), Some((4, 16)));
+        s.goto(1, 17); // just after the `)`
+        assert_eq!(s.bracket_pair(), Some((16, 4)));
+        s.goto(1, 2);
+        assert_eq!(s.bracket_pair(), None);
     }
 }

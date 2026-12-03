@@ -167,14 +167,19 @@ impl Shell {
         let cwd = path.parent().map(Path::to_path_buf);
         let args = if is_media(path) {
             // Video and audio play in the pane (`tf play`: space pause, arrows seek, q quit).
-            vec!["play".into(), path.display().to_string()]
+            vec!["--hold".into(), "play".into(), path.display().to_string()]
         } else if is_image(path) {
-            vec!["img".into(), "--wait".into(), path.display().to_string()]
+            vec![
+                "--hold".into(),
+                "img".into(),
+                "--wait".into(),
+                path.display().to_string(),
+            ]
         } else if is_pdf(path) {
             // `tf pdf` pages through the document and waits for `q`, so the pane stays open.
-            vec!["pdf".into(), path.display().to_string()]
+            vec!["--hold".into(), "pdf".into(), path.display().to_string()]
         } else {
-            vec!["view".into(), path.display().to_string()]
+            vec!["--hold".into(), "view".into(), path.display().to_string()]
         };
         self.split_with(PaneKind::Terminal {
             cwd,
@@ -314,8 +319,13 @@ impl Shell {
         let Some(ex) = self.explorer.as_mut() else {
             return false;
         };
-        if modifiers.control() || modifiers.alt() || modifiers.logo() {
-            return false; // shortcuts keep working
+        // Shortcuts keep working; Ctrl+Enter is the explorer's own ("open beside").
+        let open_side = modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+            && matches!(key, Key::Named(Named::Enter));
+        if !open_side && (modifiers.control() || modifiers.alt() || modifiers.logo()) {
+            return false;
         }
         let sel = ex.selected_row().cloned();
         if ex.prompting() {
@@ -393,6 +403,12 @@ impl Shell {
             Key::Named(Named::F5) => {
                 ex.refresh();
                 self.git_root = None;
+            }
+            // Ctrl+Enter: open the file beside what is on screen (like splitting a terminal).
+            Key::Named(Named::Enter) if modifiers.control() => {
+                if let Some(r) = sel.filter(|r| !r.is_dir) {
+                    self.open_file_side(&r.path, None);
+                }
             }
             Key::Named(Named::Enter | Named::Space) => {
                 let i = ex.selected();

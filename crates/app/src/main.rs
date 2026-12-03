@@ -9,6 +9,7 @@ mod layout;
 mod live;
 mod offload;
 mod palette;
+mod project;
 mod search;
 mod sessions;
 mod shell;
@@ -29,6 +30,8 @@ fn run() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    // A program started from the desktop has a bare PATH: make the usual tool folders visible to everything it starts.
+    mahzenterm_platform::add_tool_dirs_to_path();
     mahzenterm_platform::check_display()?;
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())

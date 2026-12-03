@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use iced::mouse;
 use iced::widget::canvas::{self, Cache, Frame, Geometry, Path, Text};
-use iced::widget::{column, container, row, text, Space};
+use iced::widget::{column, container, row, text};
 use iced::{
     alignment, font, Color, Element, Font, Length, Padding, Pixels, Point, Rectangle, Renderer,
     Size, Theme,
@@ -113,6 +113,9 @@ fn token_color(tok: Token, t: Tokens) -> Color {
         Token::Number => t.warn,
         Token::Comment => t.text_dim,
         Token::Type => mix(t.accent, t.text, 0.5),
+        Token::Function => mix(t.text, t.accent, 0.35),
+        Token::Attribute => mix(t.warn, t.text_dim, 0.5),
+        Token::Constant => mix(t.warn, t.text, 0.4),
     }
 }
 
@@ -365,6 +368,7 @@ impl<M> Canvas<'_, M> {
             _ => Vec::new(),
         };
         let sels: Vec<(usize, usize)> = buf.selections().iter().map(|s| s.range()).collect();
+        let bracket_pair = st.bracket_pair();
         for r in 0..rows {
             let line = st.scroll + r;
             if line >= buf.line_count() {
@@ -409,6 +413,40 @@ impl<M> Canvas<'_, M> {
                         Size::new(w, ch),
                         mix(t.bg, t.accent, 0.35),
                     );
+                }
+            }
+            // The bracket under the cursor and its partner.
+            if let Some((p, q)) = bracket_pair {
+                for at in [p, q] {
+                    if at >= ls && at < le {
+                        let (x, w) = rect(at, at + 1);
+                        let hi = mix(t.bg, t.accent, 0.5);
+                        frame.fill_rectangle(Point::new(x, y), Size::new(w.max(cw), ch), hi);
+                    }
+                }
+            }
+            // Indent guides: a faint vertical line at every indentation level inside the leading whitespace.
+            {
+                let lead = text_line
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .map(|c| if c == '\t' { TAB_WIDTH } else { 1 })
+                    .sum::<usize>();
+                let step = if st.indent.tabs {
+                    TAB_WIDTH
+                } else {
+                    st.indent.size.max(1)
+                };
+                if lead > step && !text_line.trim().is_empty() {
+                    let mut k = step;
+                    while k < lead {
+                        frame.fill_rectangle(
+                            Point::new(gutter + k as f32 * cw, y),
+                            Size::new(1.0, ch),
+                            mix(t.bg, t.border, 0.8),
+                        );
+                        k += step;
+                    }
                 }
             }
             // Text.
@@ -560,11 +598,15 @@ pub fn view<'a, M: Clone + 'a>(
                     if active { "\u{258f}" } else { "" }
                 ))
                 .size(12)
+                .wrapping(iced::widget::text::Wrapping::None)
                 .color(if active { t.text } else { t.text_dim })
             };
             let mut r = row![
                 field("find", query, !*in_replace),
-                text(count).size(12).color(t.text_dim)
+                text(count)
+                    .size(12)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .color(t.text_dim)
             ]
             .spacing(12);
             if *show_replace {
@@ -572,12 +614,14 @@ pub fn view<'a, M: Clone + 'a>(
                 r = r.push(
                     text("Tab switch \u{b7} \u{23ce} replace \u{b7} Ctrl+Alt+\u{23ce} all")
                         .size(11)
+                        .wrapping(iced::widget::text::Wrapping::None)
                         .color(t.text_dim),
                 );
             } else {
                 r = r.push(
                     text("\u{23ce} next \u{b7} Shift+\u{23ce} previous \u{b7} Esc close")
                         .size(11)
+                        .wrapping(iced::widget::text::Wrapping::None)
                         .color(t.text_dim),
                 );
             }
@@ -585,26 +629,31 @@ pub fn view<'a, M: Clone + 'a>(
         }
         Mode::Goto(d) => text(format!("go to line: {d}\u{258f}"))
             .size(12)
+            .wrapping(iced::widget::text::Wrapping::None)
             .color(t.accent)
             .into(),
         Mode::SaveAs(n) => text(format!(
             "save as: {n}\u{258f}   \u{23ce} save \u{b7} Esc cancel"
         ))
         .size(12)
+        .wrapping(iced::widget::text::Wrapping::None)
         .color(t.accent)
         .into(),
         Mode::Rename(n) => text(format!(
             "rename to: {n}\u{258f}   \u{23ce} rename \u{b7} Esc cancel"
         ))
         .size(12)
+        .wrapping(iced::widget::text::Wrapping::None)
         .color(t.accent)
         .into(),
         Mode::Confirm(q) => text(format!("{q}   \u{23ce} yes \u{b7} Esc no"))
             .size(12)
+            .wrapping(iced::widget::text::Wrapping::None)
             .color(t.warn)
             .into(),
         Mode::Edit => text(st.notice.clone().unwrap_or_default())
             .size(12)
+            .wrapping(iced::widget::text::Wrapping::None)
             .color(t.warn)
             .into(),
     };
@@ -631,8 +680,8 @@ pub fn view<'a, M: Clone + 'a>(
                 .size(12)
                 .font(fonts::MONO_BOLD)
                 .color(if st.buffer.is_dirty() { t.warn } else { t.text }),
-            middle,
-            Space::new().width(Length::Fill),
+            // The message takes the room left between the name and the position, and is cut there.
+            container(middle).width(Length::Fill).clip(true),
             text(problems).size(12).color(t.danger),
             text(format!(
                 "{}   {}   {}",

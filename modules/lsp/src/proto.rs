@@ -138,7 +138,10 @@ pub(crate) fn initialize_params(root: &Path) -> Value {
                         "activeParameterSupport": true
                     }
                 },
-                "rename": {"prepareSupport": false}
+                "rename": {"prepareSupport": false},
+                "formatting": {"dynamicRegistration": false},
+                "references": {"dynamicRegistration": false},
+                "documentSymbol": {"hierarchicalDocumentSymbolSupport": true}
             },
             "workspace": {"workspaceEdit": {"documentChanges": true}}
         }
@@ -507,6 +510,120 @@ fn parse_edit(e: &Value) -> Option<TextEdit> {
     })
 }
 
+/// Parse the answer to `textDocument/formatting`: a list of edits (or null for "nothing to change").
+pub fn parse_text_edits(result: &Value) -> Result<Vec<TextEdit>, String> {
+    let Some(list) = result.as_array() else {
+        return Ok(Vec::new());
+    };
+    if list.len() > MAX_EDITS {
+        return Err("the server asked for more changes than this editor accepts".into());
+    }
+    list.iter()
+        .map(|e| {
+            parse_edit(e).ok_or_else(|| "the server sent an edit that cannot be read".to_owned())
+        })
+        .collect()
+}
+
+/// A named place in a file, from `textDocument/documentSymbol`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Symbol {
+    pub name: String,
+    /// `function`, `class`, `field` ...
+    pub kind: &'static str,
+    /// 0-based line and UTF-16 column of the name.
+    pub line: usize,
+    pub col: usize,
+    /// The symbol it is inside (a method's class), empty at top level.
+    pub container: String,
+}
+
+/// Most symbols kept.
+const MAX_SYMBOLS: usize = 5_000;
+
+fn symbol_kind(n: u64) -> &'static str {
+    match n {
+        1 => "file",
+        2 => "module",
+        3 => "namespace",
+        4 => "package",
+        5 => "class",
+        6 => "method",
+        7 => "property",
+        8 => "field",
+        9 => "constructor",
+        10 => "enum",
+        11 => "interface",
+        12 => "function",
+        13 => "variable",
+        14 => "constant",
+        15 => "string",
+        16 => "number",
+        17 => "boolean",
+        18 => "array",
+        19 => "object",
+        20 => "key",
+        21 => "null",
+        22 => "enum member",
+        23 => "struct",
+        24 => "event",
+        25 => "operator",
+        26 => "type",
+        _ => "symbol",
+    }
+}
+
+/// Parse `textDocument/documentSymbol`: either a tree (`DocumentSymbol`, with children) or a flat list
+/// (`SymbolInformation`). The tree is flattened, parents first.
+pub fn parse_symbols(result: &Value) -> Vec<Symbol> {
+    fn walk(v: &Value, container: &str, out: &mut Vec<Symbol>, depth: usize) {
+        if out.len() >= MAX_SYMBOLS || depth > 32 {
+            return;
+        }
+        let Some(name) = v.get("name").and_then(Value::as_str) else {
+            return;
+        };
+        let name: String = name.chars().filter(|c| !c.is_control()).take(120).collect();
+        let kind = symbol_kind(v.get("kind").and_then(Value::as_u64).unwrap_or(0));
+        // DocumentSymbol has `selectionRange`; SymbolInformation has `location.range`.
+        let start = v
+            .get("selectionRange")
+            .or_else(|| v.get("range"))
+            .or_else(|| v.get("location").and_then(|l| l.get("range")))
+            .and_then(|r| position(r.get("start")?));
+        let Some((line, col)) = start else {
+            return;
+        };
+        let own_container = v
+            .get("containerName")
+            .and_then(Value::as_str)
+            .unwrap_or(container)
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect::<String>();
+        out.push(Symbol {
+            name: name.clone(),
+            kind,
+            line,
+            col,
+            container: own_container,
+        });
+        if let Some(children) = v.get("children").and_then(Value::as_array) {
+            for c in children {
+                walk(c, &name, out, depth + 1);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(list) = result.as_array() {
+        for v in list {
+            walk(v, "", &mut out, 0);
+        }
+    }
+    out
+}
+
 /// Parse a `WorkspaceEdit` (`changes` or `documentChanges`). Creating, renaming or deleting files is refused: a
 /// rename of a symbol only changes text.
 pub fn parse_workspace_edit(result: &Value) -> Result<Vec<FileEdit>, String> {
@@ -777,6 +894,54 @@ mod tests {
         assert!(reply_to_server_request(&json!({"method": "window/logMessage"})).is_none());
         assert!(reply_to_server_request(&json!({"id": 1, "result": null})).is_none());
         assert!(reply_to_server_request(&json!({"id": [1], "method": "x"})).is_none());
+    }
+
+    #[test]
+    fn formatting_answers_and_symbols_are_parsed_in_both_shapes() {
+        let e = json!({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "newText": "x"});
+        assert_eq!(
+            parse_text_edits(&json!([e.clone(), e.clone()]))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(parse_text_edits(&Value::Null).unwrap().is_empty());
+        assert!(parse_text_edits(&json!([{"newText": "x"}])).is_err());
+        // A tree: the method is inside the class.
+        let tree = json!([{"name": "Point", "kind": 5, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 9, "character": 0}},
+            "selectionRange": {"start": {"line": 0, "character": 6}, "end": {"line": 0, "character": 11}},
+            "children": [{"name": "norm", "kind": 6, "range": {"start": {"line": 2, "character": 4}, "end": {"line": 4, "character": 0}},
+                          "selectionRange": {"start": {"line": 2, "character": 8}, "end": {"line": 2, "character": 12}}}]}]);
+        let s = parse_symbols(&tree);
+        assert_eq!(s.len(), 2);
+        assert_eq!(
+            (s[0].name.as_str(), s[0].kind, s[0].line, s[0].col),
+            ("Point", "class", 0, 6)
+        );
+        assert_eq!(
+            (s[1].name.as_str(), s[1].kind, s[1].container.as_str()),
+            ("norm", "method", "Point")
+        );
+        // A flat list.
+        let flat = json!([{"name": "main", "kind": 12, "containerName": "app", "location": {"uri": "file:///a.rs", "range": {"start": {"line": 3, "character": 3}, "end": {"line": 3, "character": 7}}}}]);
+        let f = parse_symbols(&flat);
+        assert_eq!(
+            (
+                f[0].name.as_str(),
+                f[0].kind,
+                f[0].line,
+                f[0].container.as_str()
+            ),
+            ("main", "function", 3, "app")
+        );
+        assert!(parse_symbols(&Value::Null).is_empty());
+        assert!(
+            parse_symbols(&json!([{"kind": 1}])).is_empty(),
+            "no name, no symbol"
+        );
+        // Control characters never reach the screen.
+        let bad = json!([{"name": "a\u{1b}[2Jb", "kind": 12, "range": {"start": {"line": 0, "character": 0}}}]);
+        assert_eq!(parse_symbols(&bad)[0].name, "a[2Jb");
     }
 
     #[test]

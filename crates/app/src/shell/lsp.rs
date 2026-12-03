@@ -29,6 +29,9 @@ pub(super) enum Ask {
     Completion,
     Signature,
     Rename,
+    Format,
+    References,
+    Symbols,
     /// Suggestions after typing; the number is the editor's key counter when asked (an older answer is dropped).
     AutoCompletion(u64),
     /// The call being typed, same idea.
@@ -97,11 +100,30 @@ impl Shell {
         let Some(path) = p.state.buffer.path().map(Path::to_path_buf) else {
             return;
         };
-        let Some(server) = self.lsp_settings.servers.get(lang).cloned() else {
+        let path_var = std::env::var_os("PATH");
+        let Some(server) = self.lsp_settings.server_for(lang, path_var.as_deref()) else {
+            // A language with a usual server that is not installed: say which, once per language.
+            if self.lsp_settings.auto && !self.lsp_hinted.contains(lang) {
+                if let Some(k) = lsp::defaults::known(lang)
+                    .filter(|_| !self.lsp_settings.disabled.iter().any(|d| d == lang))
+                {
+                    self.lsp_hinted.insert(lang.to_owned());
+                    if let Some(p) = self.editors.get_mut(&key) {
+                        p.state.notice = Some(format!(
+                            "no {lang} language server installed: {}",
+                            k.install
+                        ));
+                    }
+                }
+            }
             return;
         };
         if !self.lsp_clients.contains_key(lang) {
-            let root = project_root(path.parent().unwrap_or(Path::new(".")));
+            // Inside the open project the server works from its root; elsewhere from the file's repository.
+            let root = match &self.project {
+                Some(p) if path.starts_with(&p.root) => p.root.clone(),
+                _ => project_root(path.parent().unwrap_or(Path::new("."))),
+            };
             match lsp::Client::start(lang, &server, &root, self.lsp_tx.clone()) {
                 Ok(c) => {
                     self.lsp_clients.insert(lang.to_owned(), c);
@@ -213,6 +235,9 @@ impl Shell {
             Ask::Hover => client.hover(&path, line, at),
             Ask::Completion | Ask::AutoCompletion(_) => client.completion(&path, line, at),
             Ask::Signature | Ask::AutoSignature(_) => client.signature_help(&path, line, at),
+            Ask::Format => client.formatting(&path, p.state.indent.size, !p.state.indent.tabs),
+            Ask::References => client.references(&path, line, at),
+            Ask::Symbols => client.document_symbols(&path),
             Ask::Rename => return,
         };
         self.lsp_pending.insert((lang.to_owned(), id), (key, ask));
@@ -286,6 +311,42 @@ impl Shell {
         self.lsp_pending
             .insert((lang.to_owned(), id), (key, Ask::Rename));
         p.state.notice = Some("asking the language server...".into());
+    }
+
+    fn editor_notice(&mut self, key: PaneKey, text: String) {
+        if let Some(p) = self.editors.get_mut(&key) {
+            p.state.notice = Some(text);
+            p.state.revision = p.state.revision.wrapping_add(1);
+        }
+    }
+
+    /// Apply a server's edits to an open file: checked as a whole first, then made last position first so earlier
+    /// positions hold still. Returns how many changes were made.
+    fn edit_open_buffer_checked(
+        &mut self,
+        key: PaneKey,
+        edits: &[lsp::TextEdit],
+    ) -> Result<usize, String> {
+        let Some(p) = self.editors.get_mut(&key) else {
+            return Err("the file was closed".into());
+        };
+        let text = p.state.buffer.text();
+        lsp::apply_edits(&text, edits)?;
+        let mut edits = edits.to_vec();
+        edits.sort_by_key(|e| std::cmp::Reverse((e.start, e.end)));
+        let at = |buf: &mahzenterm_editor::Buffer, line: usize, utf16: usize| {
+            let (start, end) = buf.line_range(line.min(buf.line_count().saturating_sub(1)));
+            (start + lsp::char_col(&buf.line(line), utf16)).min(end)
+        };
+        for e in &edits {
+            let (a, b) = (
+                at(&p.state.buffer, e.start.0, e.start.1),
+                at(&p.state.buffer, e.end.0, e.end.1),
+            );
+            p.state.buffer.replace_range(a, b, &e.new_text);
+        }
+        p.state.revision = p.state.revision.wrapping_add(1);
+        Ok(edits.len())
     }
 
     /// The server proposed changes for a rename: apply them, or ask first when files on disk would change.
@@ -490,6 +551,47 @@ impl Shell {
         }
         match ask {
             Ask::Rename => self.on_rename_edits(key, result),
+            Ask::Format => match lsp::parse_text_edits(result) {
+                Err(e) => self.editor_notice(key, format!("format refused: {e}")),
+                Ok(edits) if edits.is_empty() => {
+                    self.editor_notice(key, "already formatted".into())
+                }
+                Ok(edits) => {
+                    let msg = match self.edit_open_buffer_checked(key, &edits) {
+                        Ok(n) => format!("formatted ({n} changes, not saved)"),
+                        Err(e) => format!("format refused: {e}"),
+                    };
+                    self.editor_notice(key, msg);
+                }
+            },
+            Ask::References => {
+                let places = lsp::parse_locations(result);
+                if places.is_empty() {
+                    self.editor_notice(key, "no uses found".into());
+                } else {
+                    self.open_references_picker(&places);
+                }
+            }
+            Ask::Symbols => {
+                let symbols = lsp::parse_symbols(result);
+                let file = self
+                    .editors
+                    .get(&key)
+                    .and_then(|p| p.state.buffer.path().map(Path::to_path_buf));
+                let lines: Vec<String> = self
+                    .editors
+                    .get(&key)
+                    .map(|p| {
+                        (0..p.state.buffer.line_count())
+                            .map(|l| p.state.buffer.line(l))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match (file, symbols.is_empty()) {
+                    (Some(f), false) => self.open_symbols_picker(&f, &symbols, &lines),
+                    _ => self.editor_notice(key, "no symbols in this file".into()),
+                }
+            }
             Ask::AutoCompletion(seq) | Ask::AutoSignature(seq)
                 if !self.editors.get(&key).is_some_and(|p| {
                     let auto = if matches!(ask, Ask::AutoSignature(_)) {
@@ -1048,5 +1150,137 @@ mod tests {
             Some(true),
             "the earlier message stays; nothing new was added"
         );
+    }
+
+    #[test]
+    fn a_format_answer_edits_the_buffer_as_a_whole_or_not_at_all() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = super::super::tests::shell();
+        let (key, _) = open(&mut s, d.path(), "a.rs", "fn   a( ){}\n");
+        let edit = |l, c, el, ec, t: &str| serde_json::json!({"range": {"start": {"line": l, "character": c}, "end": {"line": el, "character": ec}}, "newText": t});
+        respond(
+            &mut s,
+            key,
+            Ask::Format,
+            1,
+            serde_json::json!([edit(0, 2, 0, 5, " "), edit(0, 6, 0, 9, "() ")]),
+        );
+        let p = &s.editors[&key].state;
+        assert_eq!(p.buffer.text(), "fn a() {}\n");
+        assert!(p
+            .notice
+            .as_deref()
+            .unwrap()
+            .starts_with("formatted (2 changes"));
+        assert!(
+            p.buffer.is_dirty(),
+            "formatting is an edit; saving is the user's step"
+        );
+        // Nothing to do, and a bad answer that changes nothing.
+        respond(&mut s, key, Ask::Format, 2, serde_json::json!([]));
+        assert_eq!(
+            s.editors[&key].state.notice.as_deref(),
+            Some("already formatted")
+        );
+        respond(
+            &mut s,
+            key,
+            Ask::Format,
+            3,
+            serde_json::json!([edit(0, 0, 0, 3, "x"), edit(0, 2, 0, 4, "y")]),
+        );
+        assert!(s.editors[&key]
+            .state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("overlap"));
+        assert_eq!(s.editors[&key].state.buffer.text(), "fn a() {}\n");
+        respond(
+            &mut s,
+            key,
+            Ask::Format,
+            4,
+            serde_json::json!([{"newText": "x"}]),
+        );
+        assert!(s.editors[&key]
+            .state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("format refused"));
+    }
+
+    #[test]
+    fn references_and_symbols_open_pickers_that_narrow_and_jump() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = super::super::tests::shell();
+        let (key, path) = open(
+            &mut s,
+            d.path(),
+            "a.rs",
+            "fn one() {}\nfn two() { one(); }\n",
+        );
+        let at = |l: usize, c: usize| serde_json::json!({"start": {"line": l, "character": c}, "end": {"line": l, "character": c + 3}});
+        respond(
+            &mut s,
+            key,
+            Ask::References,
+            1,
+            serde_json::json!([{"uri": lsp::path_to_uri(&path), "range": at(0, 3)}, {"uri": lsp::path_to_uri(&path), "range": at(1, 13)}]),
+        );
+        let f = s.finder.as_ref().unwrap();
+        assert_eq!(f.mode, super::super::finder::Mode::References);
+        assert_eq!(f.items.len(), 2);
+        assert_eq!(f.items[1].at, Some((2, 14)));
+        assert!(f.items[1].detail.contains("one();"), "{:?}", f.items[1]);
+        // Enter opens the place: the pane for the file with the cursor there.
+        s.finder.as_mut().unwrap().selected = 1;
+        let _ = s.finder_open(None, false);
+        assert_eq!(
+            s.editors[&key]
+                .state
+                .buffer
+                .line_col(s.editors[&key].state.buffer.cursor()),
+            (1, 13)
+        );
+        // Symbols: narrow by typing, then jump.
+        let sym = |n: &str, line: usize| serde_json::json!({"name": n, "kind": 12, "range": at(line, 3), "selectionRange": at(line, 3)});
+        respond(
+            &mut s,
+            key,
+            Ask::Symbols,
+            2,
+            serde_json::json!([sym("one", 0), sym("two", 1)]),
+        );
+        let f = s.finder.as_mut().unwrap();
+        assert_eq!(f.items.len(), 2);
+        f.query = "tw".into();
+        f.rank_files();
+        assert_eq!(f.items.len(), 1);
+        assert_eq!(
+            (f.items[0].path.as_str(), f.items[0].detail.as_str()),
+            ("two", "function")
+        );
+        let _ = s.finder_open(None, false);
+        assert_eq!(
+            s.editors[&key]
+                .state
+                .buffer
+                .line_col(s.editors[&key].state.buffer.cursor()),
+            (1, 3)
+        );
+        // No answer: a message, no picker.
+        respond(&mut s, key, Ask::References, 3, serde_json::Value::Null);
+        assert_eq!(
+            s.editors[&key].state.notice.as_deref(),
+            Some("no uses found")
+        );
+        respond(&mut s, key, Ask::Symbols, 4, serde_json::json!([]));
+        assert_eq!(
+            s.editors[&key].state.notice.as_deref(),
+            Some("no symbols in this file")
+        );
+        assert!(s.finder.is_none());
     }
 }

@@ -14,6 +14,9 @@ const COMMENT: Style = Style {
     ..Style::fg(7)
 };
 const TYPE: Style = Style::fg(6);
+const FUNCTION: Style = Style::fg(12);
+const ATTRIBUTE: Style = Style::fg(5);
+const CONSTANT: Style = Style::fg(11);
 
 /// The terminal style of a token class (the 16 ANSI slots, so every theme restyles it).
 fn style_of(t: Token) -> Style {
@@ -24,6 +27,9 @@ fn style_of(t: Token) -> Style {
         Token::Number => NUMBER,
         Token::Comment => COMMENT,
         Token::Type => TYPE,
+        Token::Function => FUNCTION,
+        Token::Attribute => ATTRIBUTE,
+        Token::Constant => CONSTANT,
     }
 }
 

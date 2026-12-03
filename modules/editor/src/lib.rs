@@ -12,6 +12,7 @@ mod history;
 mod io;
 mod keymap;
 mod search;
+pub mod smart;
 mod state;
 mod view;
 

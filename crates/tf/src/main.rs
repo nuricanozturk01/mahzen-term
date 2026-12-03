@@ -388,8 +388,26 @@ fn show_pdf(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// Run `tf`. With `--hold` first (the app passes it when it opens a file preview in a pane) an error is shown and
+/// waits for Enter: a pane closes when its program ends, and a message that vanishes with it explains nothing.
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    mahzenterm_platform::add_tool_dirs_to_path();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let hold = args.first().is_some_and(|a| a == "--hold");
+    if hold {
+        args.remove(0);
+    }
+    let code = run(&args);
+    if hold && code != ExitCode::SUCCESS && std::io::stdin().is_terminal() {
+        eprint!("\n-- press Enter to close --");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+    code
+}
+
+fn run(args: &[String]) -> ExitCode {
+    let args: Vec<String> = args.to_vec();
     match args.first().map(String::as_str) {
         Some("web") => match web::run(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,

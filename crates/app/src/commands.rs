@@ -51,6 +51,11 @@ pub mod id {
     pub const PALETTE_OPEN: &str = "palette.open";
     pub const WIDGETS_PICK: &str = "widgets.pick";
     pub const KEYS_EDIT: &str = "keys.edit";
+    pub const PROJECT_OPEN: &str = "project.open";
+    pub const PROJECT_CLOSE: &str = "project.close";
+    pub const PROJECT_RUN: &str = "project.run";
+    pub const EDITOR_SPLIT_RIGHT: &str = "editor.split_right";
+    pub const EDITOR_SPLIT_DOWN: &str = "editor.split_down";
     pub const BROWSER_OPEN: &str = "browser.open";
     pub const BROWSER_TEXT: &str = "browser.text";
     pub const PROMPT_PREV: &str = "terminal.prompt_prev";
@@ -142,6 +147,13 @@ pub fn builtin_registry(themes: &Themes) -> Registry {
             .when("panes.multiple"),
         CommandSpec::new(PALETTE_OPEN, "Show Command Palette", "View").key("Ctrl+Shift+P"),
         CommandSpec::new(KEYS_EDIT, "Keyboard Shortcuts...", "View").key("Ctrl+K Ctrl+S"),
+        CommandSpec::new(PROJECT_OPEN, "Project: Open...", "Project").key("Ctrl+Alt+O"),
+        CommandSpec::new(PROJECT_CLOSE, "Project: Close", "Project"),
+        CommandSpec::new(PROJECT_RUN, "Project: Run...", "Project").key("Ctrl+Alt+R"),
+        CommandSpec::new(EDITOR_SPLIT_RIGHT, "Editor: Split Right", "Editor")
+            .key("Ctrl+\\")
+            .when("editor.focused"),
+        CommandSpec::new(EDITOR_SPLIT_DOWN, "Editor: Split Down", "Editor").when("editor.focused"),
         CommandSpec::new(BROWSER_OPEN, "Browser: Open...", "Browser").key("Ctrl+Alt+B"),
         CommandSpec::new(BROWSER_TEXT, "Browser: Open Text Browser", "Browser")
             .key("Ctrl+Alt+Shift+B"),
@@ -278,6 +290,11 @@ mod tests {
                 + 9
                 + 4
                 + 2
+                + 1
+                + 1
+                + 1
+                + 1
+                + 1
                 + 1
                 + 1
                 + 1
