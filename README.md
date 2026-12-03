@@ -25,12 +25,6 @@ The crates are published on Repsy. Do this once: tell cargo where the registry i
 repsy = { index = "sparse+https://repo.repsy.io/nuricanozturk/mahzenterm/" }
 ```
 
-If the repository is private, also log in once (the token is stored in `~/.cargo/credentials.toml`):
-
-```sh
-cargo login --registry repsy
-```
-
 Then install the app and its helper `tf` (shows documents, PDF, images, video and web pages):
 
 ```sh
