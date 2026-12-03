@@ -15,18 +15,46 @@ Idle: about 28 MB of RAM and no CPU.
 
 ## Install
 
-**With cargo** (the crates are on the Repsy registry; `tf` is the helper that shows documents, PDF, images, video and web pages):
+### From the Repsy registry (`cargo install`)
+
+The crates are published on Repsy. Do this once: tell cargo where the registry is, in `~/.cargo/config.toml`
+(`%USERPROFILE%\.cargo\config.toml` on Windows):
+
+```toml
+[registries]
+repsy = { index = "sparse+https://repo.repsy.io/nuricanozturk/mahzenterm/" }
+```
+
+If the repository is private, also log in once (the token is stored in `~/.cargo/credentials.toml`):
+
+```sh
+cargo login --registry repsy
+```
+
+Then install the app and its helper `tf` (shows documents, PDF, images, video and web pages):
 
 ```sh
 cargo install mahzenterm mahzenterm-tf --registry repsy
 ```
 
-Needs Rust 1.99 or newer. On Linux install the build libraries first
-(`libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev pkg-config`).
+Both programs land in `~/.cargo/bin`, which must be on your `PATH`. Check:
 
-**From a release archive** (Linux x86_64, macOS arm64, Windows x86_64): unpack, keep `mahzenterm` and `tf` in one folder.
+```sh
+mahzenterm --version        # 2.0.0
+tf --version
+```
 
-**From source:** `cargo build --release -p mahzenterm -p mahzenterm-tf` (binaries in `target/release`).
+Update to a newer version: run the same command with `--force`. Remove: `cargo uninstall mahzenterm mahzenterm-tf`.
+
+Needs Rust 1.99 or newer. On Linux install the build libraries first:
+`sudo apt install libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev pkg-config`.
+The first build takes a few minutes.
+
+### Other ways
+
+- **Release archive** (Linux x86_64, macOS arm64, Windows x86_64): unpack, keep `mahzenterm` and `tf` in one folder, run `mahzenterm`.
+- **From source:** `git clone`, then `cargo run --release -p mahzenterm` to try it, or
+  `cargo install --path crates/app && cargo install --path crates/tf` to install your own build.
 
 Optional tools, each feature tells you what is missing:
 
@@ -39,6 +67,8 @@ Optional tools, each feature tells you what is missing:
 | Language servers | the server of your language | installed from the app (see below) | same |
 
 ## Start
+
+After `cargo install` just type the command (no `cargo run` needed):
 
 ```sh
 mahzenterm                 # a terminal
