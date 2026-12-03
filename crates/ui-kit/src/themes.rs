@@ -160,41 +160,32 @@ pub fn parse_theme(text: &str, origin: &str) -> Result<Theme, ThemeError> {
 const BUILTIN: [(&str, &str); 11] = [
     (
         "mahzenterm-dark",
-        include_str!("../../../themes/mahzenterm-dark.toml"),
+        include_str!("../themes/mahzenterm-dark.toml"),
     ),
     (
         "mahzenterm-abyss",
-        include_str!("../../../themes/mahzenterm-abyss.toml"),
+        include_str!("../themes/mahzenterm-abyss.toml"),
     ),
     (
         "mahzenterm-light",
-        include_str!("../../../themes/mahzenterm-light.toml"),
+        include_str!("../themes/mahzenterm-light.toml"),
     ),
-    (
-        "tokyo-night",
-        include_str!("../../../themes/tokyo-night.toml"),
-    ),
-    ("dracula", include_str!("../../../themes/dracula.toml")),
-    ("nord", include_str!("../../../themes/nord.toml")),
-    (
-        "gruvbox-dark",
-        include_str!("../../../themes/gruvbox-dark.toml"),
-    ),
+    ("tokyo-night", include_str!("../themes/tokyo-night.toml")),
+    ("dracula", include_str!("../themes/dracula.toml")),
+    ("nord", include_str!("../themes/nord.toml")),
+    ("gruvbox-dark", include_str!("../themes/gruvbox-dark.toml")),
     (
         "solarized-dark",
-        include_str!("../../../themes/solarized-dark.toml"),
+        include_str!("../themes/solarized-dark.toml"),
     ),
-    (
-        "synthwave-84",
-        include_str!("../../../themes/synthwave-84.toml"),
-    ),
+    ("synthwave-84", include_str!("../themes/synthwave-84.toml")),
     (
         "catppuccin-mocha",
-        include_str!("../../../themes/catppuccin-mocha.toml"),
+        include_str!("../themes/catppuccin-mocha.toml"),
     ),
     (
         "catppuccin-latte",
-        include_str!("../../../themes/catppuccin-latte.toml"),
+        include_str!("../themes/catppuccin-latte.toml"),
     ),
 ];
 

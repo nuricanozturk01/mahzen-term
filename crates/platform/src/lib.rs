@@ -530,11 +530,9 @@ mod path_tests {
                 || d == Path::new("/usr/local/bin")
                 || d == Path::new("/home/me/.cargo/bin")
         };
-        let out = super::path_with_tool_dirs(
-            Some(std::ffi::OsStr::new("/usr/bin:/bin:/usr/local/bin")),
-            Some(Path::new("/home/me")),
-            exists,
-        );
+        // The input PATH is built with the platform's own separator (`:` on Unix, `;` on Windows).
+        let given = std::env::join_paths(["/usr/bin", "/bin", "/usr/local/bin"]).unwrap();
+        let out = super::path_with_tool_dirs(Some(&given), Some(Path::new("/home/me")), exists);
         let dirs: Vec<_> = std::env::split_paths(&out).collect();
         assert_eq!(
             dirs,

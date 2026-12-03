@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+publish = ["repsy"]
+description = "MahzenTerm platform layer: the only place with operating-system specific code"
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 # Like the workspace, except that `unsafe` may be allowed on single functions here (CLAUDE.md: only `term` and
 # `platform`, each with a `// SAFETY:` comment).

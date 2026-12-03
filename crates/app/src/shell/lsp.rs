@@ -1350,7 +1350,7 @@ mod tests {
         assert!(s.lsp_status_text().contains("switched off"));
     }
 
-    /// Downloads the real server (about 50 MB): run with `cargo test -p mahzenterm-app real_jdtls -- --ignored`.
+    /// Downloads the real server (about 50 MB): run with `cargo test -p mahzenterm real_jdtls -- --ignored`.
     #[cfg(unix)]
     #[test]
     #[ignore = "needs network access and downloads about 50 MB"]

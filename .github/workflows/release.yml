@@ -1,7 +1,7 @@
 name: Release
 
-# Builds MahzenTerm (`mahzenterm-app`) and its helper `tf` for Linux x86_64, macOS arm64 and Windows x86_64.
-# - Push a tag like `v0.1.0`: builds everything and publishes a GitHub release with the archives and SHA256SUMS.
+# Builds MahzenTerm (`mahzenterm`) and its helper `tf` for Linux x86_64, macOS arm64 and Windows x86_64.
+# - Push a tag like `v2.0.0`: builds everything and publishes a GitHub release with the archives and SHA256SUMS.
 # - "Run workflow" (manual): builds everything and keeps the archives as workflow artifacts, no release.
 
 on:
@@ -58,7 +58,7 @@ jobs:
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libvulkan-dev pkg-config
 
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }} -p mahzenterm-app -p mahzenterm-tf
+        run: cargo build --release --locked --target ${{ matrix.target }} -p mahzenterm -p mahzenterm-tf
 
       - name: Package (Linux and macOS)
         if: matrix.archive == 'tar.gz'
@@ -67,7 +67,7 @@ jobs:
           set -euo pipefail
           name="mahzenterm-${{ matrix.name }}"
           mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/mahzenterm-app" "dist/$name/mahzenterm"
+          cp "target/${{ matrix.target }}/release/mahzenterm" "dist/$name/mahzenterm"
           cp "target/${{ matrix.target }}/release/tf" "dist/$name/tf"
           cp README.md LICENSE-APACHE LICENSE-MIT "dist/$name/"
           # Icons and desktop entry (Linux: copy `share/` into ~/.local/share; macOS: the .icns is for a future .app bundle).
@@ -87,7 +87,7 @@ jobs:
         run: |
           $name = "mahzenterm-${{ matrix.name }}"
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/mahzenterm-app.exe" "dist/$name/mahzenterm.exe"
+          Copy-Item "target/${{ matrix.target }}/release/mahzenterm.exe" "dist/$name/mahzenterm.exe"
           Copy-Item "target/${{ matrix.target }}/release/tf.exe" "dist/$name/tf.exe"
           Copy-Item "assets/icon/mahzenterm.ico" "dist/$name/mahzenterm.ico"
           Copy-Item README.md, LICENSE-APACHE, LICENSE-MIT "dist/$name/"
