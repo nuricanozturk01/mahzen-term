@@ -830,7 +830,8 @@ mod tests {
 
     #[test]
     fn the_workspace_commands_have_keys_in_their_own_family() {
-        let r = crate::commands::builtin_registry(&mahzenterm_ui_kit::Themes::builtin());
+        // The plain (non-Mac) defaults: on a Mac `builtin_registry` adds Cmd keys next to these.
+        let r = crate::commands::builtin_registry_for(&mahzenterm_ui_kit::Themes::builtin(), false);
         let key = |id: &str| {
             r.iter()
                 .find(|c| c.id == id)

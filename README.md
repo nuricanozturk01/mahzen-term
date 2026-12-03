@@ -81,6 +81,47 @@ every key, rebindable.
 
 ![The command palette](images/palette.png)
 
+## Make it your default terminal
+
+A desktop starts programs with a short `PATH` that usually lacks `~/.cargo/bin`. Give the desktop a full path or a link, once:
+
+```sh
+sudo ln -sf ~/.cargo/bin/mahzenterm /usr/local/bin/mahzenterm     # after cargo install
+```
+
+(A release archive: put `mahzenterm` and `tf` in one folder, link `mahzenterm` the same way.)
+
+**Linux Mint (Cinnamon):** `Ctrl+Alt+T` and *Open in Terminal* in the file manager use this setting:
+
+```sh
+gsettings set org.cinnamon.desktop.default-applications.terminal exec 'mahzenterm'
+gsettings set org.cinnamon.desktop.default-applications.terminal exec-arg ''
+```
+
+Or in the menu: *Preferred Applications → Terminal → Custom*, command `mahzenterm`. If `Ctrl+Alt+T` still opens the old one:
+*Keyboard → Shortcuts → Launchers → Terminal*, make sure it holds `Ctrl+Alt+T`. Undo: set `exec` back to `gnome-terminal`.
+
+**Ubuntu, Debian and other Linux** (what `x-terminal-emulator` and many launchers use):
+
+```sh
+sudo update-alternatives --install /usr/bin/x-terminal-emulator x-terminal-emulator /usr/local/bin/mahzenterm 50
+sudo update-alternatives --set x-terminal-emulator /usr/local/bin/mahzenterm
+```
+
+**GNOME / Ubuntu desktop:** the built-in `Ctrl+Alt+T` starts GNOME Terminal. *Settings → Keyboard → Keyboard Shortcuts →
+Custom Shortcuts → +*: name `MahzenTerm`, command `mahzenterm`, shortcut `Ctrl+Alt+T` (clear the old *Launch terminal* shortcut first).
+**KDE:** *System Settings → Applications → Default Applications → Terminal emulator → Other…* `mahzenterm`; and a shortcut under *Keyboard → Shortcuts*.
+**XFCE:** *Settings → Preferred Applications → Utilities → Terminal Emulator → Other…*.
+
+**Windows:** Windows Terminal's *default terminal application* list only offers programs registered with Windows. Make a shortcut to
+`mahzenterm.exe`, open its *Properties*, set *Shortcut key* to `Ctrl+Alt+T`.
+**macOS:** there is no system-wide default terminal setting. Run `mahzenterm` from any shell, or bind it to a key with Shortcuts or Raycast.
+
+Good to know: the first terminal starts in the folder the program was launched from (Nemo's *Open in Terminal* gives it that folder),
+and `mahzenterm FOLDER` opens it as a project. Launchers that run a command through the terminal (`terminal -e command`) are not supported yet.
+Add the app to the menu with a `~/.local/share/applications/mahzenterm.desktop` file (`Exec=/usr/local/bin/mahzenterm %F`, `Icon=` the
+`images/icon.png` from this repository); release archives already contain one.
+
 ## What it does
 
 - **Terminal:** tabs, splits, zoom, detach a pane into its own window, scrollback search (regex, whole word), clickable
