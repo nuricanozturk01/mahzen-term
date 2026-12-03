@@ -21,6 +21,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub use proto::{
+    apply_edits, parse_signature_help, parse_workspace_edit, FileEdit, Signature, TextEdit,
+    MAX_EDITS, MAX_EDIT_FILES,
+};
+pub use proto::{
     char_col, parse_completions, parse_hover, parse_locations, path_to_uri, plain_snippet,
     uri_to_path, utf16_col, Completion, Diag, DiagSeverity, Location,
 };
@@ -63,7 +67,7 @@ pub enum Event {
         path: String,
         diags: Vec<Diag>,
     },
-    /// The answer to a request (`definition`, `hover` or `completion`); the caller knows which one it asked.
+    /// The answer to a request (`definition`, `hover`, `completion`, `signatureHelp` or `rename`); the caller knows which one it asked.
     Response {
         lang: String,
         request: i64,
@@ -105,9 +109,18 @@ impl Client {
         };
         let stdin = Arc::new(Mutex::new(stdin));
         let reader_lang = lang.to_owned();
+        let reply_to = Arc::clone(&stdin);
         std::thread::spawn(move || {
             let mut r = BufReader::new(stdout);
             while let Ok(Some(body)) = proto::read_message(&mut r) {
+                // Servers ask the client things too (progress, configuration, registrations): answer "nothing",
+                // so none of them waits for us.
+                if let Some(reply) = proto::reply_to_server_request(&body) {
+                    if let Ok(mut s) = reply_to.lock() {
+                        let _ = s.write_all(&proto::frame(&reply)).and_then(|()| s.flush());
+                    }
+                    continue;
+                }
                 if let Some(ev) = proto::event_from(&reader_lang, &body) {
                     if events.unbounded_send(ev).is_err() {
                         return;
@@ -184,6 +197,21 @@ impl Client {
             "textDocument/completion",
             proto::position_params(path, line, utf16),
         )
+    }
+
+    /// Ask what call is being typed at a position. Returns the request id echoed in the event.
+    pub fn signature_help(&self, path: &Path, line: usize, utf16: usize) -> i64 {
+        self.request(
+            "textDocument/signatureHelp",
+            proto::position_params(path, line, utf16),
+        )
+    }
+
+    /// Ask for the changes that rename the symbol at a position. Returns the request id echoed in the event.
+    pub fn rename(&self, path: &Path, line: usize, utf16: usize, new_name: &str) -> i64 {
+        let mut params = proto::position_params(path, line, utf16);
+        params["newName"] = json!(new_name);
+        self.request("textDocument/rename", params)
     }
 
     /// Ask for the definition at a 0-based line and UTF-16 column. Returns the request id echoed in the event.
@@ -288,6 +316,11 @@ while True:
     elif m.get("method") == "textDocument/definition":
         uri = m["params"]["textDocument"]["uri"]
         send({"jsonrpc": "2.0", "id": m["id"], "result": {"uri": uri, "range": {"start": {"line": 4, "character": 2}, "end": {"line": 4, "character": 3}}}})
+    elif m.get("method") == "textDocument/signatureHelp":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"signatures": [{"label": "fn f(a, b)", "parameters": [{"label": "a"}, {"label": "b"}], "activeParameter": 1}]}})
+    elif m.get("method") == "textDocument/rename":
+        uri = m["params"]["textDocument"]["uri"]
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"changes": {uri: [{"range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 4}}, "newText": m["params"]["newName"]}]}}})
     elif m.get("method") == "exit":
         break
 "#;
@@ -340,6 +373,115 @@ while True:
         assert_eq!(request, id);
         let locations = parse_locations(&result);
         assert_eq!((locations[0].line, locations[0].col), (4, 2));
+        // Signature help and rename travel the same way.
+        let id = client.signature_help(&file, 0, 3);
+        let Some(Event::Response {
+            request, result, ..
+        }) = wait(&mut rx)
+        else {
+            panic!("no signature answer")
+        };
+        assert_eq!(request, id);
+        assert_eq!(
+            parse_signature_help(&result).unwrap().active.as_deref(),
+            Some("b")
+        );
+        let id = client.rename(&file, 0, 3, "renamed");
+        let Some(Event::Response {
+            request, result, ..
+        }) = wait(&mut rx)
+        else {
+            panic!("no rename answer")
+        };
+        assert_eq!(request, id);
+        let files = parse_workspace_edit(&result).unwrap();
+        assert_eq!(
+            apply_edits("fn x() {}\n", &files[0].edits).unwrap(),
+            "fn renamed() {}\n"
+        );
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Talks to a real rust-analyzer when one is installed (skipped otherwise): completion, signature help, rename.
+    #[test]
+    fn a_real_rust_analyzer_answers_completion_signature_and_rename() {
+        // A rustup shim without the component starts but fails: that is "not installed" too.
+        if !Command::new("rust-analyzer")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mz-ra-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let src = "fn add_numbers(first: i32, second: i32) -> i32 {\n    first + second\n}\n\nfn main() {\n    let total = add_numbers(1, 2);\n    let more = add_numbers(3, 4);\n    println!(\"{total} {more}\");\n    let v: Vec<i32> = Vec::new();\n    v.le\n}\n";
+        let file = dir.join("src/main.rs");
+        std::fs::write(&file, src).unwrap();
+        let (tx, mut rx) = futures_channel::mpsc::unbounded();
+        let server = Server {
+            command: "rust-analyzer".into(),
+            args: vec![],
+        };
+        let client = Client::start("rust", &server, &dir, tx).unwrap();
+        client.did_open(&file, src);
+        // Wait for an answer to `id`, up to a minute (the first start indexes the standard library).
+        let answer = |rx: &mut futures_channel::mpsc::UnboundedReceiver<Event>, id: i64| {
+            for _ in 0..2400 {
+                while let Ok(ev) = rx.try_recv() {
+                    match ev {
+                        Event::Response {
+                            request, result, ..
+                        } if request == id => return Some(result),
+                        Event::Exited { .. } => return None,
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            None
+        };
+        // Signature help just after `add_numbers(1, ` on line 5: the second parameter is active.
+        let mut sig = None;
+        for _ in 0..40 {
+            let id = client.signature_help(&file, 5, 31);
+            if let Some(r) = answer(&mut rx, id) {
+                sig = parse_signature_help(&r);
+                if sig.is_some() {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let sig = sig.expect("signature help from rust-analyzer");
+        assert!(sig.label.contains("add_numbers"), "{sig:?}");
+        assert!(
+            sig.active.as_deref().is_some_and(|a| a.contains("second")),
+            "{sig:?}"
+        );
+        // Completion after `v.le`.
+        let id = client.completion(&file, 9, 8);
+        let items = parse_completions(&answer(&mut rx, id).expect("completion answer"));
+        assert!(
+            items.iter().any(|c| c.label.starts_with("len")),
+            "{items:?}"
+        );
+        // Rename `total` (line 5, column 8) to `sum`: the definition and the use in the macro.
+        let id = client.rename(&file, 5, 9, "sum");
+        let edit = parse_workspace_edit(&answer(&mut rx, id).expect("rename answer")).unwrap();
+        assert_eq!(edit.len(), 1);
+        let renamed = apply_edits(src, &edit[0].edits).unwrap();
+        assert!(
+            renamed.contains("let sum = add_numbers(1, 2);"),
+            "{renamed}"
+        );
+        assert!(renamed.contains("{sum} {more}"), "{renamed}");
         drop(client);
         let _ = std::fs::remove_dir_all(&dir);
     }

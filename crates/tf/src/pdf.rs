@@ -125,6 +125,13 @@ pub fn text(path: &Path) -> Result<String, String> {
 
 /// One page as PNG bytes. poppler writes files, so a private folder holds the result.
 pub fn page_png(path: &Path, page: u32, dpi: u32) -> Result<Vec<u8>, String> {
+    render_png(path, page, dpi, None)
+}
+
+/// Pixels of a page to keep: `(x, y, width, height)` in the rendered image.
+pub type Crop = (u32, u32, u32, u32);
+
+fn render_png(path: &Path, page: u32, dpi: u32, crop: Option<Crop>) -> Result<Vec<u8>, String> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
@@ -132,8 +139,14 @@ pub fn page_png(path: &Path, page: u32, dpi: u32) -> Result<Vec<u8>, String> {
     std::fs::create_dir(&dir).map_err(|e| format!("cannot create a temporary folder: {e}"))?;
     let root = dir.join("page");
     let (p, d) = (page.to_string(), dpi.to_string());
-    let result = Command::new("pdftoppm")
-        .args(["-png", "-singlefile", "-r", &d, "-f", &p, "-l", &p])
+    let mut cmd = Command::new("pdftoppm");
+    cmd.args(["-png", "-singlefile", "-r", &d, "-f", &p, "-l", &p]);
+    if let Some((x, y, w, h)) = crop {
+        // poppler cuts the picture itself, so a zoomed page is never drawn in full.
+        cmd.args(["-x", &x.to_string(), "-y", &y.to_string()]);
+        cmd.args(["-W", &w.to_string(), "-H", &h.to_string()]);
+    }
+    let result = cmd
         .arg(path)
         .arg(&root)
         .stdin(Stdio::null())
@@ -169,15 +182,74 @@ pub fn page_png(path: &Path, page: u32, dpi: u32) -> Result<Vec<u8>, String> {
     png
 }
 
+/// Highest zoom level (times the size of the fitted page).
+pub const MAX_ZOOM: u32 = 4;
+
+/// What part of the page is shown: zoom level and the offset of the window, in half windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct View {
+    pub zoom: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            zoom: 1,
+            x: 0,
+            y: 0,
+        }
+    }
+}
+
+impl View {
+    /// Furthest the window can move at the current zoom, in half windows.
+    fn max_pan(self) -> u32 {
+        (self.zoom - 1) * 2
+    }
+
+    /// Show the page whole again (after a page change the zoom stays, the window goes to the centre).
+    pub fn centre(&mut self) {
+        self.x = self.max_pan() / 2;
+        self.y = self.max_pan() / 2;
+    }
+
+    /// Apply a zoom or pan command; returns whether the picture changes.
+    pub fn apply(&mut self, cmd: Cmd) -> bool {
+        let before = *self;
+        match cmd {
+            Cmd::Zoom(d) => {
+                self.zoom = self.zoom.saturating_add_signed(d).clamp(1, MAX_ZOOM);
+                self.centre();
+            }
+            Cmd::Fit => *self = Self::default(),
+            Cmd::Pan(dx, dy) => {
+                self.x = self.x.saturating_add_signed(dx).min(self.max_pan());
+                self.y = self.y.saturating_add_signed(dy).min(self.max_pan());
+            }
+            _ => {}
+        }
+        *self != before
+    }
+}
+
 /// What the user typed at the page prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cmd {
     Goto(u32),
+    /// Zoom in (`+1`) or out (`-1`) one level.
+    Zoom(i32),
+    /// Back to the whole page.
+    Fit,
+    /// Move the zoomed window by half windows (right, down).
+    Pan(i32, i32),
     Quit,
     Help,
 }
 
-/// Interpret a line: Enter or `n` next, `p` previous, `f`/`l` first/last, a number goes to that page, `q` quits.
+/// Interpret a line: Enter or `n` next, `p` previous, `f`/`l` first/last, a number goes to that page, `+`/`-` zoom,
+/// `0` or `fit` shows the whole page, `<` `>` `^` `v` move a zoomed page, `q` quits.
 pub fn parse_command(line: &str, current: u32, total: u32) -> Cmd {
     let l = line.trim().to_ascii_lowercase();
     let clamp = |p: u32| p.clamp(1, total.max(1));
@@ -186,11 +258,56 @@ pub fn parse_command(line: &str, current: u32, total: u32) -> Cmd {
         "p" | "prev" | "k" | "b" => Cmd::Goto(clamp(current.saturating_sub(1))),
         "f" | "first" | "g" => Cmd::Goto(1),
         "l" | "last" => Cmd::Goto(total.max(1)),
+        "+" | "=" | "in" | "zoom" => Cmd::Zoom(1),
+        "-" | "out" => Cmd::Zoom(-1),
+        "0" | "fit" => Cmd::Fit,
+        "<" | "left" => Cmd::Pan(-1, 0),
+        ">" | "right" => Cmd::Pan(1, 0),
+        "^" | "up" => Cmd::Pan(0, -1),
+        "v" | "down" => Cmd::Pan(0, 1),
         "q" | "quit" | "exit" => Cmd::Quit,
         other => other
             .parse::<u32>()
             .map_or(Cmd::Help, |n| Cmd::Goto(clamp(n))),
     }
+}
+
+/// Size of a page in pixels at `dpi`, from `pdfinfo` (rotation applied).
+pub fn page_size_px(path: &Path, page: u32, dpi: u32) -> Result<(u32, u32), String> {
+    let p = page.to_string();
+    let out = run("pdfinfo", &["-f", &p, "-l", &p], path, &[])?;
+    parse_page_size(&String::from_utf8_lossy(&out), page, dpi)
+        .ok_or_else(|| "cannot read the page size".to_owned())
+}
+
+/// `Page    1 size: 595.276 x 841.89 pts (A4)` and `Page    1 rot: 90` from `pdfinfo -f N -l N`.
+pub fn parse_page_size(info: &str, page: u32, dpi: u32) -> Option<(u32, u32)> {
+    let size_key = format!("Page{page:>5} size:");
+    let rot_key = format!("Page{page:>5} rot:");
+    let size = info.lines().find_map(|l| l.strip_prefix(&size_key))?;
+    let mut nums = size
+        .split_whitespace()
+        .filter_map(|t| t.parse::<f64>().ok());
+    let (w, h) = (nums.next()?, nums.next()?);
+    let rot: u32 = info
+        .lines()
+        .find_map(|l| l.strip_prefix(&rot_key))
+        .and_then(|r| r.trim().parse().ok())
+        .unwrap_or(0);
+    let (w, h) = if rot % 180 == 90 { (h, w) } else { (w, h) };
+    let px = |pts: f64| (pts * f64::from(dpi) / 72.0).ceil().clamp(1.0, 20_000.0) as u32;
+    Some((px(w), px(h)))
+}
+
+/// The part of the page `view` shows, as PNG: the whole page at `dpi` when not zoomed, else a window of the
+/// page drawn at `dpi * zoom` (poppler cuts it, so zooming stays fast).
+pub fn view_png(path: &Path, page: u32, dpi: u32, view: View) -> Result<Vec<u8>, String> {
+    if view.zoom <= 1 {
+        return page_png(path, page, dpi);
+    }
+    let (w, h) = page_size_px(path, page, dpi)?;
+    let (x, y) = (view.x * w / 2, view.y * h / 2);
+    render_png(path, page, dpi * view.zoom, Some((x, y, w, h)))
 }
 
 #[cfg(test)]
@@ -269,6 +386,44 @@ mod tests {
     }
 
     #[test]
+    fn zoom_and_pan_commands_move_the_window_inside_the_page() {
+        assert_eq!(parse_command("+", 1, 5), Cmd::Zoom(1));
+        assert_eq!(parse_command("-", 1, 5), Cmd::Zoom(-1));
+        assert_eq!(parse_command("0", 1, 5), Cmd::Fit);
+        assert_eq!(parse_command(">", 1, 5), Cmd::Pan(1, 0));
+        let mut v = View::default();
+        assert!(!v.apply(Cmd::Zoom(-1)), "already whole");
+        assert!(!v.apply(Cmd::Pan(1, 1)), "nothing to move when whole");
+        assert!(v.apply(Cmd::Zoom(1)));
+        assert_eq!((v.zoom, v.x, v.y), (2, 1, 1), "zooming centres the window");
+        assert!(v.apply(Cmd::Pan(-1, -1)));
+        assert!(!v.apply(Cmd::Pan(-1, 0)), "stops at the left edge");
+        for _ in 0..10 {
+            v.apply(Cmd::Pan(1, 1));
+        }
+        assert_eq!((v.x, v.y), (2, 2), "stops at the far edge");
+        for _ in 0..10 {
+            v.apply(Cmd::Zoom(1));
+        }
+        assert_eq!(v.zoom, MAX_ZOOM);
+        assert!(v.apply(Cmd::Fit));
+        assert_eq!(v, View::default());
+    }
+
+    #[test]
+    fn page_size_is_read_from_pdfinfo_with_rotation() {
+        let info = "Pages: 2\nPage    1 size: 612 x 792 pts (letter)\nPage    1 rot: 0\nPage    2 size: 200 x 100 pts\nPage    2 rot: 90\n";
+        assert_eq!(parse_page_size(info, 1, 72), Some((612, 792)));
+        assert_eq!(parse_page_size(info, 1, 144), Some((1224, 1584)));
+        assert_eq!(
+            parse_page_size(info, 2, 72),
+            Some((100, 200)),
+            "rotated page swaps sides"
+        );
+        assert_eq!(parse_page_size(info, 3, 72), None);
+    }
+
+    #[test]
     fn poppler_reads_text_counts_pages_and_renders_a_page() {
         if !poppler() {
             return; // not installed here: the message path is tested below
@@ -285,6 +440,27 @@ mod tests {
         );
         let png = page_png(&f, 1, 50).unwrap();
         assert!(png.starts_with(b"\x89PNG"), "a PNG came back");
+        // Zoomed: the window has the size of the whole page at the base resolution.
+        let (w, h) = page_size_px(&f, 1, 50).unwrap();
+        let zoomed = view_png(
+            &f,
+            1,
+            50,
+            View {
+                zoom: 2,
+                x: 1,
+                y: 1,
+            },
+        )
+        .unwrap();
+        let dims = |b: &[u8]| {
+            (
+                u32::from_be_bytes(b[16..20].try_into().unwrap()),
+                u32::from_be_bytes(b[20..24].try_into().unwrap()),
+            )
+        };
+        assert_eq!(dims(&zoomed), (w, h));
+        assert_eq!(dims(&png), (w, h));
         assert!(
             page_png(&f, 9, 50).is_err(),
             "a page that does not exist is an error"

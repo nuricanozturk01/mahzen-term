@@ -173,6 +173,8 @@ pub struct Snapshot {
     pub links: Vec<String>,
     /// Images to draw over the cells they cover.
     pub images: Vec<ImageView>,
+    /// What the program on this screen asked to hear about the mouse.
+    pub mouse: crate::mouse::MouseLevel,
 }
 
 /// A link found on screen: its cells and target.
@@ -240,6 +242,19 @@ fn scan_url(chars: &[char], at: usize) -> Option<(usize, usize)> {
         .iter()
         .any(|s| lower.starts_with(s) && lower.len() > s.len());
     (ok && (a..=b).contains(&at)).then_some((a, b))
+}
+
+fn mouse_level_of(mode: TermMode) -> crate::mouse::MouseLevel {
+    use crate::mouse::MouseLevel;
+    if mode.contains(TermMode::MOUSE_MOTION) {
+        MouseLevel::Motion
+    } else if mode.contains(TermMode::MOUSE_DRAG) {
+        MouseLevel::Drag
+    } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+        MouseLevel::Click
+    } else {
+        MouseLevel::Off
+    }
 }
 
 impl Snapshot {
@@ -689,6 +704,31 @@ impl Session {
         }
     }
 
+    /// What the running program asked to hear about the mouse (xterm modes 1000, 1002, 1003).
+    pub fn mouse_level(&self) -> crate::mouse::MouseLevel {
+        mouse_level_of(*self.term().mode())
+    }
+
+    /// Send a pointer event to the program when it asked for it. Returns whether it did.
+    pub fn send_mouse(&self, kind: crate::mouse::MouseKind, col: u16, row: u16) -> bool {
+        use crate::mouse::{encode_mouse, MouseEncoding};
+        let mode = *self.term().mode();
+        let encoding = if mode.contains(TermMode::SGR_MOUSE) {
+            MouseEncoding::Sgr
+        } else if mode.contains(TermMode::UTF8_MOUSE) {
+            MouseEncoding::Utf8
+        } else {
+            MouseEncoding::X10
+        };
+        match encode_mouse(mouse_level_of(mode), encoding, kind, col, row) {
+            Some(bytes) => {
+                self.write(&bytes);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Paste text, using bracketed paste when the program asked for it. ESC is stripped.
     pub fn paste(&self, text: &str) {
         let clean: String = text.chars().filter(|&c| c != '\x1b').collect();
@@ -1082,6 +1122,7 @@ impl Session {
             display_offset: offset,
             links,
             images: self.visible_images(&term, offset),
+            mouse: mouse_level_of(content.mode),
         }
     }
 
@@ -1362,6 +1403,36 @@ mod tests {
             None,
             "a report from another host is a remote path"
         );
+    }
+
+    #[test]
+    fn a_program_that_asks_for_the_mouse_gets_reports_and_only_then() {
+        use crate::mouse::{MouseKind, MouseLevel};
+        // The program writes whatever it receives to a file, after asking for clicks in the SGR encoding.
+        let out = std::env::temp_dir().join(format!("mz-mouse-{}", std::process::id()));
+        let script = format!(
+            "printf '\\033[?1000h\\033[?1006h'; stty raw -echo; dd bs=1 count=9 of={} 2>/dev/null; sleep 1",
+            out.display()
+        );
+        let s = run(&script, Size::new(30, 3));
+        let snap = wait_for(&s, |p| p.mouse != MouseLevel::Off);
+        assert_eq!(snap.mouse, MouseLevel::Click);
+        assert_eq!(s.mouse_level(), MouseLevel::Click);
+        assert!(s.send_mouse(MouseKind::Press, 4, 2));
+        assert!(
+            !s.send_mouse(MouseKind::Move, 4, 2),
+            "moves were not asked for"
+        );
+        let end = Instant::now() + Duration::from_secs(5);
+        while std::fs::read(&out).map_or(true, |b| b.len() < 9) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read(&out).unwrap_or_default(), b"\x1b[<0;5;3M");
+        let _ = std::fs::remove_file(&out);
+        // A plain shell never asked: nothing is sent.
+        let plain = run("sleep 2", Size::new(30, 3));
+        assert_eq!(plain.mouse_level(), MouseLevel::Off);
+        assert!(!plain.send_mouse(MouseKind::Press, 0, 0));
     }
 
     #[test]

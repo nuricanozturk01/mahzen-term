@@ -220,7 +220,16 @@ impl<M> canvas::Program<M> for Canvas<'_, M> {
         let g = self.pane.cache.draw(renderer, bounds.size(), |frame| {
             self.paint(frame, bounds.size())
         });
-        vec![g]
+        // The boxes next to the cursor are their own layer: text of the code layer is drawn over fills of the same
+        // layer, so a box drawn in it would let the code underneath show through.
+        let st = &self.pane.state;
+        if st.completion.is_none() && st.hover.is_none() && st.signature.is_none() {
+            return vec![g];
+        }
+        let mut frame = Frame::new(renderer, bounds.size());
+        let (cw, ch) = (self.m.cell_width, self.m.cell_height);
+        self.paint_popups(&mut frame, bounds.size(), self.gutter(), cw, ch);
+        vec![g, frame.into_geometry()]
     }
 }
 
@@ -228,6 +237,8 @@ impl<M> Canvas<'_, M> {
     /// The suggestion list or the hover text, in a box next to the cursor (below it, or above near the bottom).
     fn paint_popups(&self, frame: &mut Frame, size: Size, gutter: f32, cw: f32, ch: f32) {
         let (st, t, m) = (&self.pane.state, self.t, self.m);
+        // The signature hint sits above the cursor line, so it never covers the suggestions below it.
+        let mut above = false;
         let rows: Vec<(String, bool)> = if let Some(c) = &st.completion {
             let first = c.selected.saturating_sub(POPUP_ROWS - 1);
             c.items()
@@ -248,6 +259,23 @@ impl<M> Canvas<'_, M> {
                 .take(POPUP_ROWS + 4)
                 .map(|l| (l.chars().take(POPUP_COLS + 20).collect(), false))
                 .collect()
+        } else if let Some(sig) = &st.signature {
+            // The call being typed: the signature, the parameter the cursor is on, and a line of documentation.
+            let mut v = vec![(sig.label.chars().take(POPUP_COLS + 20).collect(), false)];
+            if let Some(a) = &sig.active {
+                v.push((
+                    format!("\u{25b8} {a}")
+                        .chars()
+                        .take(POPUP_COLS + 20)
+                        .collect(),
+                    true,
+                ));
+            }
+            if !sig.doc.is_empty() {
+                v.push((sig.doc.chars().take(POPUP_COLS + 20).collect(), false));
+            }
+            above = true;
+            v
         } else {
             return;
         };
@@ -271,7 +299,9 @@ impl<M> Canvas<'_, M> {
             .unwrap_or(1);
         let (w, h) = ((chars as f32 + 2.0) * cw, rows.len() as f32 * ch + 6.0);
         let x = x0.min((size.width - w).max(0.0));
-        let y = if y0 + ch + h <= size.height {
+        let y = if above && y0 - h >= 0.0 {
+            y0 - h
+        } else if y0 + ch + h <= size.height {
             y0 + ch
         } else {
             (y0 - h).max(0.0)
@@ -295,7 +325,7 @@ impl<M> Canvas<'_, M> {
             frame.fill_text(Text {
                 content: line.clone(),
                 position: Point::new(x + cw, ry),
-                color: if *selected || st.hover.is_some() {
+                color: if *selected || st.hover.is_some() || st.signature.is_some() {
                     t.text
                 } else {
                     t.text_dim
@@ -456,7 +486,6 @@ impl<M> Canvas<'_, M> {
                 }
             }
         }
-        self.paint_popups(frame, size, gutter, cw, ch);
         // The gutter separator.
         frame.fill_rectangle(
             Point::new(gutter - 4.0, 0.0),
@@ -564,6 +593,16 @@ pub fn view<'a, M: Clone + 'a>(
         .size(12)
         .color(t.accent)
         .into(),
+        Mode::Rename(n) => text(format!(
+            "rename to: {n}\u{258f}   \u{23ce} rename \u{b7} Esc cancel"
+        ))
+        .size(12)
+        .color(t.accent)
+        .into(),
+        Mode::Confirm(q) => text(format!("{q}   \u{23ce} yes \u{b7} Esc no"))
+            .size(12)
+            .color(t.warn)
+            .into(),
         Mode::Edit => text(st.notice.clone().unwrap_or_default())
             .size(12)
             .color(t.warn)

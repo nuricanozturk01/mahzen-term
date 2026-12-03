@@ -130,8 +130,17 @@ pub(crate) fn initialize_params(root: &Path) -> Value {
             "textDocument": {
                 "synchronization": {"didSave": false},
                 "publishDiagnostics": {"relatedInformation": false},
-                "definition": {"linkSupport": false}
-            }
+                "definition": {"linkSupport": false},
+                "signatureHelp": {
+                    "signatureInformation": {
+                        "documentationFormat": ["plaintext", "markdown"],
+                        "parameterInformation": {"labelOffsetSupport": true},
+                        "activeParameterSupport": true
+                    }
+                },
+                "rename": {"prepareSupport": false}
+            },
+            "workspace": {"workspaceEdit": {"documentChanges": true}}
         }
     })
 }
@@ -377,6 +386,243 @@ pub fn parse_hover(result: &Value) -> Vec<String> {
     out
 }
 
+/// What a server says about the call being typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signature {
+    /// The whole signature, `fn push(&mut self, value: T)`.
+    pub label: String,
+    /// The parameter the cursor is on, when the server says which.
+    pub active: Option<String>,
+    /// First line of the documentation, may be empty.
+    pub doc: String,
+}
+
+/// Longest signature or documentation line kept (characters).
+const MAX_SIGNATURE: usize = 240;
+
+fn one_line(s: &str, max: usize) -> String {
+    let line = s
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("```"))
+        .unwrap_or("");
+    line.chars().filter(|c| !c.is_control()).take(max).collect()
+}
+
+/// UTF-16 range `[from, to)` of `s`, as text.
+fn utf16_slice(s: &str, from: usize, to: usize) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    for c in s.chars() {
+        if at >= to {
+            break;
+        }
+        if at >= from {
+            out.push(c);
+        }
+        at += c.len_utf16();
+    }
+    out
+}
+
+/// Parse a `signatureHelp` answer: the active signature and its active parameter.
+pub fn parse_signature_help(result: &Value) -> Option<Signature> {
+    let sigs = result.get("signatures")?.as_array()?;
+    let index = result
+        .get("activeSignature")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    let sig = sigs.get(index).or_else(|| sigs.first())?;
+    let label = one_line(sig.get("label")?.as_str()?, MAX_SIGNATURE);
+    if label.is_empty() {
+        return None;
+    }
+    let active_index = sig
+        .get("activeParameter")
+        .or_else(|| result.get("activeParameter"))
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok());
+    let active = active_index
+        .and_then(|i| sig.get("parameters")?.as_array()?.get(i))
+        .and_then(|p| match p.get("label")? {
+            Value::String(s) => Some(one_line(s, 80)),
+            Value::Array(r) => {
+                let from = usize::try_from(r.first()?.as_u64()?).ok()?;
+                let to = usize::try_from(r.get(1)?.as_u64()?).ok()?;
+                Some(one_line(
+                    &utf16_slice(sig.get("label")?.as_str()?, from, to),
+                    80,
+                ))
+            }
+            _ => None,
+        })
+        .filter(|s| !s.is_empty());
+    let doc = sig
+        .get("documentation")
+        .map(|d| match d {
+            Value::String(s) => s.clone(),
+            other => other
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        })
+        .map(|d| one_line(&d, 120))
+        .unwrap_or_default();
+    Some(Signature { label, active, doc })
+}
+
+/// One change in a file. Positions are 0-based lines and UTF-16 columns, as the server sent them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextEdit {
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+    pub new_text: String,
+}
+
+/// All the changes for one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEdit {
+    pub path: PathBuf,
+    pub edits: Vec<TextEdit>,
+}
+
+/// Most files and most edits accepted from one rename (a server is untrusted).
+pub const MAX_EDIT_FILES: usize = 500;
+pub const MAX_EDITS: usize = 20_000;
+/// Longest replacement text accepted.
+const MAX_EDIT_TEXT: usize = 256 * 1024;
+
+fn parse_edit(e: &Value) -> Option<TextEdit> {
+    let r = e.get("range")?;
+    let new_text = e.get("newText")?.as_str()?;
+    if new_text.len() > MAX_EDIT_TEXT {
+        return None;
+    }
+    Some(TextEdit {
+        start: position(r.get("start")?)?,
+        end: position(r.get("end")?)?,
+        new_text: new_text.to_owned(),
+    })
+}
+
+/// Parse a `WorkspaceEdit` (`changes` or `documentChanges`). Creating, renaming or deleting files is refused: a
+/// rename of a symbol only changes text.
+pub fn parse_workspace_edit(result: &Value) -> Result<Vec<FileEdit>, String> {
+    if result.is_null() {
+        return Ok(Vec::new());
+    }
+    let mut files: Vec<FileEdit> = Vec::new();
+    let mut total = 0usize;
+    let mut add = |uri: &str, edits: &[Value]| -> Result<(), String> {
+        let path = uri_to_path(uri).ok_or("the server named a file that is not a local path")?;
+        let parsed: Vec<TextEdit> = edits
+            .iter()
+            .map(|e| parse_edit(e).ok_or("the server sent an edit that cannot be read"))
+            .collect::<Result<_, _>>()?;
+        total += parsed.len();
+        if total > MAX_EDITS || files.len() >= MAX_EDIT_FILES {
+            return Err("the server asked for more changes than this editor accepts".into());
+        }
+        match files.iter_mut().find(|f| f.path == path) {
+            Some(f) => f.edits.extend(parsed),
+            None => files.push(FileEdit {
+                path,
+                edits: parsed,
+            }),
+        }
+        Ok(())
+    };
+    if let Some(dc) = result.get("documentChanges").and_then(Value::as_array) {
+        for item in dc {
+            if item.get("kind").is_some() {
+                return Err(
+                    "the server wants to create, rename or delete files; that is not done here"
+                        .into(),
+                );
+            }
+            let uri = item
+                .get("textDocument")
+                .and_then(|t| t.get("uri"))
+                .and_then(Value::as_str)
+                .ok_or("the server sent a change without a file")?;
+            let edits = item
+                .get("edits")
+                .and_then(Value::as_array)
+                .ok_or("the server sent a change without edits")?;
+            add(uri, edits)?;
+        }
+    } else if let Some(ch) = result.get("changes").and_then(Value::as_object) {
+        for (uri, edits) in ch {
+            add(uri, edits.as_array().map_or(&[][..], Vec::as_slice))?;
+        }
+    }
+    Ok(files)
+}
+
+/// Byte offset in `text` of a 0-based line and UTF-16 column (columns past the end of a line stop at its end).
+fn byte_offset(text: &str, starts: &[usize], line: usize, utf16: usize) -> Option<usize> {
+    let start = *starts.get(line)?;
+    let end = starts.get(line + 1).copied().unwrap_or(text.len());
+    let body = text[start..end].trim_end_matches(['\n', '\r']);
+    let mut units = 0;
+    for (i, c) in body.char_indices() {
+        if units >= utf16 {
+            return Some(start + i);
+        }
+        units += c.len_utf16();
+    }
+    Some(start + body.len())
+}
+
+/// Apply edits to a text. Edits must not overlap; they all refer to the text as it is before any of them.
+pub fn apply_edits(text: &str, edits: &[TextEdit]) -> Result<String, String> {
+    let mut starts = vec![0usize];
+    starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
+    let mut spans = Vec::with_capacity(edits.len());
+    for e in edits {
+        let from = byte_offset(text, &starts, e.start.0, e.start.1)
+            .ok_or("an edit points past the end of the file")?;
+        let to = byte_offset(text, &starts, e.end.0, e.end.1)
+            .ok_or("an edit points past the end of the file")?;
+        if to < from {
+            return Err("an edit ends before it starts".into());
+        }
+        spans.push((from, to, e.new_text.as_str()));
+    }
+    spans.sort_by_key(|(from, to, _)| (*from, *to));
+    if spans.windows(2).any(|w| w[0].1 > w[1].0) {
+        return Err("two edits overlap".into());
+    }
+    let mut out = text.to_owned();
+    for (from, to, new) in spans.into_iter().rev() {
+        out.replace_range(from..to, new);
+    }
+    Ok(out)
+}
+
+/// The answer to a request the server sent us (it has both `method` and `id`): empty, as a client with no
+/// configuration and no extra features would give. `None` for anything else.
+pub(crate) fn reply_to_server_request(msg: &Value) -> Option<Value> {
+    let method = msg.get("method")?.as_str()?;
+    let id = msg.get("id")?.clone();
+    if !(id.is_i64() || id.is_u64() || id.is_string()) {
+        return None;
+    }
+    let result = if method == "workspace/configuration" {
+        let n = msg
+            .get("params")
+            .and_then(|p| p.get("items"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        Value::Array(vec![Value::Null; n.min(64)])
+    } else {
+        Value::Null
+    };
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
 /// Turn a message from the server into an app event, if it is one we use.
 pub(crate) fn event_from(lang: &str, msg: &Value) -> Option<Event> {
     if msg.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics") {
@@ -404,6 +650,134 @@ pub(crate) fn event_from(lang: &str, msg: &Value) -> Option<Event> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn signature_help_names_the_active_parameter() {
+        let r = json!({"signatures": [
+            {"label": "fn a()", "parameters": []},
+            {"label": "fn push(&mut self, value: T)", "documentation": {"kind": "markdown", "value": "\nAppends.\nMore."},
+             "parameters": [{"label": [8, 17]}, {"label": "value: T"}], "activeParameter": 1}],
+            "activeSignature": 1});
+        let s = parse_signature_help(&r).unwrap();
+        assert_eq!(s.label, "fn push(&mut self, value: T)");
+        assert_eq!(s.active.as_deref(), Some("value: T"));
+        assert_eq!(s.doc, "Appends.");
+        // The top-level activeParameter and offset labels work too; an index past the list means "unknown".
+        let r = json!({"signatures": [{"label": "f(a, b)", "parameters": [{"label": [2, 3]}, {"label": [5, 6]}]}], "activeParameter": 1});
+        assert_eq!(
+            parse_signature_help(&r).unwrap().active.as_deref(),
+            Some("b")
+        );
+        let r = json!({"signatures": [{"label": "f(a)", "parameters": [{"label": "a"}], "activeParameter": 4}]});
+        assert_eq!(parse_signature_help(&r).unwrap().active, None);
+        assert_eq!(parse_signature_help(&json!({"signatures": []})), None);
+        assert_eq!(parse_signature_help(&Value::Null), None);
+        // Control characters never reach the screen.
+        let r = json!({"signatures": [{"label": "f\u{1b}[31m(x)"}]});
+        assert!(!parse_signature_help(&r).unwrap().label.contains('\u{1b}'));
+    }
+
+    fn edit(sl: usize, sc: usize, el: usize, ec: usize, t: &str) -> TextEdit {
+        TextEdit {
+            start: (sl, sc),
+            end: (el, ec),
+            new_text: t.into(),
+        }
+    }
+
+    #[test]
+    fn edits_apply_together_in_any_order_with_utf16_columns() {
+        let text = "let a = 1;\nlet \u{1f600}x = a + a;\n";
+        // The emoji takes 2 UTF-16 units, so `x` is at column 6 and the two `a` at 10 and 14.
+        let out = apply_edits(
+            text,
+            &[
+                edit(1, 14, 1, 15, "total"),
+                edit(0, 4, 0, 5, "total"),
+                edit(1, 10, 1, 11, "total"),
+                edit(1, 6, 1, 7, "y"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out, "let total = 1;\nlet \u{1f600}y = total + total;\n");
+        // A column past the end of the line stops at its end; the last (empty) line is addressable.
+        assert_eq!(
+            apply_edits("ab\n", &[edit(0, 99, 0, 99, "!")]).unwrap(),
+            "ab!\n"
+        );
+        assert_eq!(
+            apply_edits("ab\n", &[edit(1, 0, 1, 0, "c")]).unwrap(),
+            "ab\nc"
+        );
+        assert!(apply_edits("ab\n", &[edit(5, 0, 5, 0, "c")]).is_err());
+        assert!(
+            apply_edits("abc", &[edit(0, 0, 0, 2, "x"), edit(0, 1, 0, 3, "y")]).is_err(),
+            "overlap"
+        );
+        assert!(
+            apply_edits("abc", &[edit(0, 2, 0, 1, "x")]).is_err(),
+            "backwards"
+        );
+        assert_eq!(
+            apply_edits("a\r\nb", &[edit(0, 5, 0, 5, "!")]).unwrap(),
+            "a!\r\nb",
+            "before the line break"
+        );
+        assert_eq!(apply_edits("same", &[]).unwrap(), "same");
+    }
+
+    #[test]
+    fn workspace_edits_are_read_from_both_shapes_and_bounded() {
+        let e = json!({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "newText": "z"});
+        let by_changes = json!({"changes": {"file:///tmp/a.rs": [e.clone()], "file:///tmp/b.rs": [e.clone(), e.clone()]}});
+        let files = parse_workspace_edit(&by_changes).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files.iter().map(|f| f.edits.len()).sum::<usize>(), 3);
+        let by_doc = json!({"documentChanges": [
+            {"textDocument": {"uri": "file:///tmp/a.rs", "version": 3}, "edits": [e.clone()]},
+            {"textDocument": {"uri": "file:///tmp/a.rs", "version": 3}, "edits": [e.clone()]}]});
+        let files = parse_workspace_edit(&by_doc).unwrap();
+        assert_eq!(
+            (files.len(), files[0].edits.len()),
+            (1, 2),
+            "same file is merged"
+        );
+        assert_eq!(parse_workspace_edit(&Value::Null).unwrap(), Vec::new());
+        // File operations, non-file addresses and broken edits are refused, not half applied.
+        let create = json!({"documentChanges": [{"kind": "create", "uri": "file:///tmp/new.rs"}]});
+        assert!(parse_workspace_edit(&create)
+            .unwrap_err()
+            .contains("not done here"));
+        assert!(
+            parse_workspace_edit(&json!({"changes": {"https://evil/x": [e.clone()]}})).is_err()
+        );
+        assert!(parse_workspace_edit(
+            &json!({"changes": {"file:///tmp/a.rs": [{"newText": "x"}]}})
+        )
+        .is_err());
+        let many: Vec<Value> = (0..MAX_EDITS + 1).map(|_| e.clone()).collect();
+        assert!(parse_workspace_edit(&json!({"changes": {"file:///tmp/a.rs": many}})).is_err());
+    }
+
+    #[test]
+    fn server_requests_get_an_empty_answer_and_nothing_else_does() {
+        let ask = json!({"jsonrpc": "2.0", "id": 7, "method": "window/workDoneProgress/create", "params": {}});
+        assert_eq!(
+            reply_to_server_request(&ask).unwrap()["result"],
+            Value::Null
+        );
+        let cfg =
+            json!({"id": "a", "method": "workspace/configuration", "params": {"items": [{}, {}]}});
+        assert_eq!(
+            reply_to_server_request(&cfg).unwrap()["result"],
+            json!([null, null])
+        );
+        assert_eq!(reply_to_server_request(&cfg).unwrap()["id"], "a");
+        // Notifications (no id) and answers (no method) are not requests.
+        assert!(reply_to_server_request(&json!({"method": "window/logMessage"})).is_none());
+        assert!(reply_to_server_request(&json!({"id": 1, "result": null})).is_none());
+        assert!(reply_to_server_request(&json!({"id": [1], "method": "x"})).is_none());
+    }
 
     #[test]
     fn framing_round_trips_and_rejects_oversized_messages() {

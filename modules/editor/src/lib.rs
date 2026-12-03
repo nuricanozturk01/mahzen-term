@@ -21,8 +21,8 @@ pub use io::{LineEnding, OpenError, SaveError, SaveJob, SavedStamp, MAX_FILE_BYT
 pub use keymap::{apply, Applied, Keymap};
 pub use search::{find_all, Match, SearchOptions};
 pub use state::{
-    CompletionItem, Completions, Diagnostic, EditorState, Effect, Mode, Severity, MAX_SUGGESTIONS,
-    TAB_WIDTH,
+    Auto, CompletionItem, Completions, Diagnostic, EditorState, Effect, Mode, Severity,
+    SignatureHint, MAX_SUGGESTIONS, TAB_WIDTH,
 };
 pub use view::{char_at_visual, view, visual_col, EditorPane, Msg};
 

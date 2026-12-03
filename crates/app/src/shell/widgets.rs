@@ -223,13 +223,21 @@ impl Shell {
             {
                 continue;
             }
+            // The Kubernetes card needs the kubeconfig first; asking before it is read would show "no context".
+            if w == Widget::Kube
+                && self.kube_enabled
+                && self.kube_cfg.is_none()
+                && self.kube_error.is_none()
+            {
+                continue;
+            }
             let due = self.widget_next.get(&w).is_none_or(|t| now >= *t);
             if !due || self.widget_loading.contains(&w) {
                 continue;
             }
             self.widget_loading.insert(w);
             let job = self.widget_job(w);
-            tasks.push(Task::perform(async move { job() }, move |card| {
+            tasks.push(crate::offload::task(job, move |card| {
                 Message::WidgetData(w, Box::new(card))
             }));
         }
@@ -267,9 +275,17 @@ impl Shell {
                 let scope = self.kube_scope();
                 let program = self.kube_settings.program().to_owned();
                 let prod = self.kube_prod();
+                let error = self.kube_error.clone();
                 Box::new(move || {
                     let Some(scope) = scope else {
-                        return mahzenterm_kubernetes::card(None, "", false, &Ok(Vec::new()));
+                        let mut card =
+                            mahzenterm_kubernetes::card(None, "", false, &Ok(Vec::new()));
+                        // kubectl missing or failing is not "no current context": say what happened.
+                        if let Some(e) = error {
+                            card.badge = "unavailable".into();
+                            card.empty = e;
+                        }
+                        return card;
                     };
                     let pods = mahzenterm_kubernetes::get_pods(&scope)
                         .ok_or_else(|| "bad context or namespace name".to_owned())
@@ -293,12 +309,7 @@ impl Shell {
         let pause = self.widget_interval(w);
         self.widget_next
             .insert(w, std::time::Instant::now() + pause);
-        Task::perform(
-            async move {
-                std::thread::sleep(pause);
-            },
-            |()| Message::WidgetTick,
-        )
+        Task::perform(crate::offload::sleep(pause), |()| Message::WidgetTick)
     }
 
     /// The widget card positioned over the window, or `None` while hidden.

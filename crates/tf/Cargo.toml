@@ -21,6 +21,14 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 parquet = { version = "60.1.0", default-features = false, features = ["snap", "flate2-rust_backened"] }
 serde_json = "1.0.154"
+scraper = "0.29.0"
+url = "2.5.9"
+encoding_rs = "0.8.44"
+unicode-width = "0.2.3"
+mahzenterm-platform = { version = "0.1.0", path = "../platform" }
+ego-tree = "0.11.1"
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+sha2 = "0.11.3"
 
 [dev-dependencies]
 mahzenterm-term = { path = "../term" }

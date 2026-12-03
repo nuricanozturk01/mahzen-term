@@ -1,6 +1,6 @@
 name: Release
 
-# Builds MahzenTerm (`mahzenterm-app`) and its helper `tf` for Linux, macOS and Windows.
+# Builds MahzenTerm (`mahzenterm-app`) and its helper `tf` for Linux x86_64, macOS arm64 and Windows x86_64.
 # - Push a tag like `v0.1.0`: builds everything and publishes a GitHub release with the archives and SHA256SUMS.
 # - "Run workflow" (manual): builds everything and keeps the archives as workflow artifacts, no release.
 
@@ -31,17 +31,9 @@ jobs:
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
-          - name: linux-aarch64
-            os: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-            archive: tar.gz
           - name: macos-aarch64
             os: macos-14
             target: aarch64-apple-darwin
-            archive: tar.gz
-          - name: macos-x86_64
-            os: macos-13
-            target: x86_64-apple-darwin
             archive: tar.gz
           - name: windows-x86_64
             os: windows-latest

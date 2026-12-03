@@ -6,6 +6,11 @@ version = 2
 yanked = "deny"
 # Unmaintained crates pulled in transitively by iced/wgpu are tracked, not blocking.
 unmaintained = "workspace"
+ignore = [
+    # chrono is flagged "unmaintained" (a notice, not a vulnerability). It cannot be dropped: `parquet` (used by
+    # `tf parquet`) requires it. Review when parquet moves off chrono or when the clock code moves to `jiff`.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained notice only; required by parquet; reviewed 2026-12-03" },
+]
 
 [licenses]
 version = 2

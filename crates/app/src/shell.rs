@@ -357,6 +357,8 @@ pub struct Shell {
     font_size: f32,
     start_maximized: bool,
     fullscreen: bool,
+    /// Whether the window was maximized when it went full screen.
+    max_before_fullscreen: bool,
     /// Config values last seen, to tell a real config edit from an unrelated reload.
     config_font: f32,
     config_theme: String,
@@ -375,6 +377,7 @@ pub struct Shell {
     lsp_clients: HashMap<String, mahzenterm_lsp::Client>,
     lsp_docs: HashMap<PaneKey, lsp::Doc>,
     lsp_pending: HashMap<(String, i64), (PaneKey, lsp::Ask)>,
+    rename_pending: HashMap<PaneKey, lsp::PendingRename>,
     lsp_tx: mpsc::UnboundedSender<mahzenterm_lsp::Event>,
     lsp_rx: lsp::EventRx,
     git_panel: Option<mahzenterm_git::Panel>,
@@ -608,6 +611,7 @@ pub enum Message {
     Wake(PaneKey),
     Key(keyboard::Event),
     Resized(window::Id, Size),
+    WasMaximized(bool),
     /// Nothing to do (placeholder for inert parts of a surface).
     Noop,
     /// Show a surface in a tab / in a window of its own.
@@ -623,6 +627,7 @@ pub enum Message {
     PasteTo(PaneKey, Option<String>),
     Lsp(mahzenterm_lsp::Event),
     LspFlush(PaneKey),
+    LspAuto(PaneKey, mahzenterm_editor::Auto, u64),
     GitEntries(PathBuf, Result<Vec<mahzenterm_git::Entry>, String>, String),
     GitBranches(Result<Vec<mahzenterm_git::Branch>, String>),
     GitDone(Result<String, String>),
@@ -933,6 +938,7 @@ impl Shell {
             font_size,
             start_maximized: config.window.maximized,
             fullscreen: false,
+            max_before_fullscreen: false,
             config_font: config.terminal.font_size,
             config_theme: config.appearance.theme.clone(),
             problem,
@@ -947,6 +953,7 @@ impl Shell {
             lsp_clients: HashMap::new(),
             lsp_docs: HashMap::new(),
             lsp_pending: HashMap::new(),
+            rename_pending: HashMap::new(),
             lsp_tx,
             lsp_rx: Arc::new(Mutex::new(Some(lsp_rx))),
             git_panel: None,
@@ -1550,6 +1557,8 @@ impl Shell {
             id::PALETTE_OPEN => self.open_palette(),
             id::WIDGETS_PICK => self.open_palette_with("Widgets: "),
             id::KEYS_EDIT => self.open_keys_panel(),
+            id::BROWSER_OPEN => self.open_browser(false),
+            id::BROWSER_TEXT => self.open_browser(true),
             mahzenterm_git::id::PANEL => return self.open_git_panel(),
             mahzenterm_docker::id::PANEL => return self.open_docker_panel(),
             mahzenterm_lsp::id::RESTART => self.lsp_restart(),
@@ -1624,12 +1633,22 @@ impl Shell {
             id::APP_QUIT => return self.quit(),
             id::WINDOW_FULLSCREEN => {
                 self.fullscreen = !self.fullscreen;
-                let mode = if self.fullscreen {
-                    window::Mode::Fullscreen
+                let was_maximized = self.max_before_fullscreen;
+                return if self.fullscreen {
+                    // Remember whether the window was maximized: some window managers will not leave full screen
+                    // for a window that is also maximized, so leaving goes through the un-maximized state.
+                    self.on_main_window(|id| {
+                        window::is_maximized(id)
+                            .map(Message::WasMaximized)
+                            .chain(window::set_mode(id, window::Mode::Fullscreen))
+                    })
                 } else {
-                    window::Mode::Windowed
+                    self.on_main_window(|id| {
+                        window::maximize(id, false)
+                            .chain(window::set_mode(id, window::Mode::Windowed))
+                            .chain(window::maximize(id, was_maximized))
+                    })
                 };
-                return self.on_main_window(|id| window::set_mode(id, mode));
             }
             id::WINDOW_MAXIMIZE => {
                 return self.on_main_window(window::toggle_maximize);
@@ -1853,8 +1872,8 @@ impl Shell {
             return Task::none();
         }
         self.index_root = Some(root.clone());
-        Task::perform(
-            async move {
+        crate::offload::task(
+            move || {
                 let index = mahzenterm_explorer::search::collect(&root, hidden);
                 (root, index)
             },
@@ -1872,8 +1891,8 @@ impl Shell {
             return Task::none();
         }
         self.git_root = Some(root.clone());
-        Task::perform(
-            async move {
+        crate::offload::task(
+            move || {
                 let status = mahzenterm_explorer::git::status(&root);
                 (root, status)
             },
@@ -1914,6 +1933,7 @@ impl Shell {
                 }
             }
             Message::ClipboardDeny => self.clip_prompt = None,
+            Message::WasMaximized(m) => self.max_before_fullscreen = m,
             Message::Resized(id, size) => {
                 // Only the main window's size lays out the terminal panes.
                 if self.main_window.is_none_or(|m| m == id) {
@@ -1926,6 +1946,7 @@ impl Shell {
             Message::Noop => {}
             Message::Lsp(ev) => self.on_lsp_event(ev),
             Message::LspFlush(key) => return self.on_lsp_flush(key),
+            Message::LspAuto(key, auto, seq) => self.on_lsp_auto(key, auto, seq),
             Message::GitEntries(root, e, b) => self.on_git_entries(&root, e, b),
             Message::GitBranches(r) => self.on_git_branches(r),
             Message::GitDone(r) => return self.on_git_done(r),
@@ -2202,7 +2223,14 @@ impl Shell {
     }
 
     fn on_view_action(&mut self, key: PaneKey, action: ViewAction) {
-        if matches!(action, ViewAction::Press { .. }) {
+        if matches!(
+            action,
+            ViewAction::Press { .. }
+                | ViewAction::Mouse {
+                    kind: mahzenterm_term::MouseKind::Press,
+                    ..
+                }
+        ) {
             self.set_focus(key);
         }
         if let ViewAction::OpenLink(url) = action {
@@ -2229,6 +2257,18 @@ impl Shell {
         };
         match action {
             ViewAction::Scroll(lines) => session.scroll(lines),
+            ViewAction::Mouse { kind, col, row } => {
+                // Sent only while the program wants it; a click also ends any selection of ours.
+                if matches!(
+                    kind,
+                    mahzenterm_term::MouseKind::Press
+                        | mahzenterm_term::MouseKind::PressRight
+                        | mahzenterm_term::MouseKind::PressMiddle
+                ) {
+                    session.select_clear();
+                }
+                session.send_mouse(kind, col, row);
+            }
             ViewAction::Press { col, row, clicks } => match clicks {
                 2 => session.select_word(col, row),
                 3 => session.select_line(row),
@@ -2803,6 +2843,53 @@ pub(super) mod tests {
         let _ = s.run_command(mahzenterm_explorer::id::TOGGLE);
         assert!(s.explorer.is_none());
         assert_eq!(s.content_area().width, full);
+    }
+
+    #[test]
+    fn full_screen_toggles_and_remembers_whether_the_window_was_maximized() {
+        let mut s = shell();
+        s.main_window = Some(window::Id::unique());
+        assert!(!s.fullscreen);
+        let _ = s.run_command(commands::id::WINDOW_FULLSCREEN);
+        assert!(s.fullscreen);
+        // The window manager's answer (the window was maximized) is kept for the way back.
+        let _ = s.update(Message::WasMaximized(true));
+        assert!(s.max_before_fullscreen);
+        let _ = s.run_command(commands::id::WINDOW_FULLSCREEN);
+        assert!(!s.fullscreen);
+        assert!(s.max_before_fullscreen, "kept until the next time");
+        let _ = s.run_command(commands::id::WINDOW_FULLSCREEN);
+        assert!(s.fullscreen, "toggles again");
+    }
+
+    #[test]
+    fn the_kube_card_waits_for_the_config_instead_of_showing_no_context() {
+        use mahzenterm_kubernetes::parse_config;
+        let mut s = shell();
+        s.kube_enabled = true; // as after a real start: the kubeconfig is being read
+        let _ = s.run_command(mahzenterm_kubernetes::id::CARD);
+        assert!(s.widget_wanted(Widget::Kube));
+        let _ = s.widget_tasks();
+        assert!(
+            !s.widget_loading.contains(&Widget::Kube),
+            "no query before the context is known (it would say \"no context\" for a whole interval)"
+        );
+        s.on_kube_config(Ok(parse_config(
+            r#"{"current-context":"dev","contexts":[{"name":"dev","context":{}}]}"#,
+        )
+        .unwrap()));
+        let _ = s.widget_tasks();
+        assert!(
+            s.widget_loading.contains(&Widget::Kube),
+            "queried as soon as it is"
+        );
+        // When kubectl cannot be read at all the card still appears, saying why.
+        let mut s = shell();
+        s.kube_enabled = true;
+        let _ = s.run_command(mahzenterm_kubernetes::id::CARD);
+        s.on_kube_config(Err("kubectl was not found".into()));
+        let _ = s.widget_tasks();
+        assert!(s.widget_loading.contains(&Widget::Kube));
     }
 
     #[test]

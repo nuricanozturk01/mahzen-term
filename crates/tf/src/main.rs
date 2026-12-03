@@ -1,11 +1,14 @@
 //! `tf`: the MahzenTerm command line helper. `tf cat <file>...` shows files rendered for the terminal.
 
+pub(crate) mod browse;
 mod img;
 mod parquet_view;
 mod pdf;
 mod play;
+mod rar;
 mod sql;
 mod tools;
+mod web;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -29,7 +32,12 @@ usage:
   tf play [--start S] [--width COLS] [--no-audio] [--yes] <file|link>   play video and audio (space pause, arrows seek, f fullscreen, q quit)
   tf parquet <file.parquet> [--limit N]                    schema and the first rows of a Parquet file
   tf sql <db> [table] [--limit N]                          browse a SQLite database (read-only)
-  tf cat <archive> [--entry PATH]                          list a zip/tar/tar.gz, or show one file inside it
+  tf cat <archive> [--entry PATH]                          list a zip/tar/tar.gz/7z/rar, or show one file inside it
+                                                           (rar needs 7-Zip or unrar installed)
+  tf browse [--allow-local] [--dump] [--width N] [address|words]   text browser: links by number, back/forward, find,
+                                                           bookmarks; pictures inline, videos in `tf play`, no scripts
+  tf web [--yes] [--private] [--fallback] [address|words]  a real browser (Chrome renders HTML, CSS and JavaScript; mouse and keyboard
+                                                           work; asks before it starts; needs Chrome, Chromium, Edge or Brave)
   tf pdf [--page N] [--dpi D] [--text] <file.pdf>          look at a PDF page by page (Enter next, p previous, number, q quit)
   tf --version | --help
 
@@ -157,7 +165,8 @@ fn cat(args: &[String], paged: bool) -> Result<(), String> {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("parquet"));
-        let bytes = if is_pdf || is_parquet {
+        let is_rar = rar::is_rar(f);
+        let bytes = if is_pdf || is_parquet || is_rar {
             Vec::new()
         } else {
             read(f)?
@@ -176,7 +185,9 @@ fn cat(args: &[String], paged: bool) -> Result<(), String> {
         } else {
             f.as_path()
         };
-        let text = if is_pdf {
+        let text = if is_rar {
+            rar_text(f, a.entry.as_deref(), &opts)?
+        } else if is_pdf {
             pdf::text(f)?
         } else if is_parquet {
             parquet_view::render(f, 50, &opts)?
@@ -206,6 +217,22 @@ fn cat(args: &[String], paged: bool) -> Result<(), String> {
         return page(&collected);
     }
     Ok(())
+}
+
+/// A RAR archive: its listing, or one entry rendered by its own name.
+fn rar_text(path: &Path, entry: Option<&str>, opts: &Options) -> Result<String, String> {
+    match entry {
+        Some(e) => {
+            let data = rar::read_entry(path, e)?;
+            Ok(render(Path::new(e), &data, opts))
+        }
+        None => {
+            let (entries, cut) = rar::list(path)?;
+            Ok(mahzenterm_viewer::archive::render_entries(
+                "rar", &entries, cut, None, opts,
+            ))
+        }
+    }
 }
 
 /// `tf img`: draw each image in the terminal (Kitty graphics), with its name and size below.
@@ -318,11 +345,12 @@ fn show_pdf(args: &[String]) -> Result<(), String> {
     let interactive = std::io::stdin().is_terminal();
     let mut page = page.clamp(1, total);
     let mut out = std::io::stdout().lock();
-    let help = "Enter next \u{b7} p previous \u{b7} number go to page \u{b7} f first \u{b7} l last \u{b7} q quit";
+    let help = "Enter next \u{b7} p previous \u{b7} number go to page \u{b7} f first \u{b7} l last \u{b7} + - zoom \u{b7} < > ^ v move \u{b7} 0 whole page \u{b7} q quit";
     let mut redraw = true;
+    let mut view = pdf::View::default();
     loop {
         if redraw {
-            let png = pdf::page_png(&file, page, dpi)?;
+            let png = pdf::view_png(&file, page, dpi, view)?;
             let mut seq = img::kitty_sequences(&png, None);
             seq.extend_from_slice(b"\n");
             out.write_all(&seq).map_err(|e| e.to_string())?;
@@ -331,7 +359,12 @@ fn show_pdf(args: &[String]) -> Result<(), String> {
             writeln!(out, "page {page}/{total}").map_err(|e| e.to_string())?;
             return Ok(());
         }
-        write!(out, "page {page}/{total}   {help}\n> ").map_err(|e| e.to_string())?;
+        let zoom = if view.zoom > 1 {
+            format!("  zoom {}x", view.zoom)
+        } else {
+            String::new()
+        };
+        write!(out, "page {page}/{total}{zoom}   {help}\n> ").map_err(|e| e.to_string())?;
         out.flush().map_err(|e| e.to_string())?;
         let mut line = String::new();
         if std::io::stdin()
@@ -344,8 +377,12 @@ fn show_pdf(args: &[String]) -> Result<(), String> {
             pdf::Cmd::Quit => return Ok(()),
             pdf::Cmd::Goto(p) => {
                 redraw = p != page;
+                if redraw {
+                    view.centre();
+                }
                 page = p;
             }
+            c @ (pdf::Cmd::Zoom(_) | pdf::Cmd::Fit | pdf::Cmd::Pan(..)) => redraw = view.apply(c),
             pdf::Cmd::Help => redraw = false,
         }
     }
@@ -354,6 +391,20 @@ fn show_pdf(args: &[String]) -> Result<(), String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("web") => match web::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("tf: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("browse") => match browse::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("tf: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some("play") => match play::run(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {

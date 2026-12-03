@@ -111,8 +111,8 @@ impl Shell {
         let root = project_root(&dir);
         self.palette = None;
         self.finder = Some(Finder::new(mode, root.clone()));
-        Task::perform(
-            async move { (root.clone(), ps::collect(&root)) },
+        crate::offload::task(
+            move || (root.clone(), ps::collect(&root)),
             |(root, idx)| Message::FinderIndex(root, idx),
         )
     }
@@ -151,8 +151,8 @@ impl Shell {
             },
         );
         f.busy = !query.pattern.is_empty();
-        Task::perform(
-            async move {
+        crate::offload::task(
+            move || {
                 std::thread::sleep(PAUSE);
                 if latest.load(Ordering::SeqCst) != generation {
                     return (generation, None);

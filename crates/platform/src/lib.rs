@@ -229,3 +229,118 @@ mod tests {
         );
     }
 }
+
+/// A flag that turns true when the process is asked to end: SIGTERM, SIGHUP (the terminal closed) and SIGINT on Unix.
+/// Programs that own child processes or temporary files poll it and shut down in order, instead of dying with
+/// their children still running.
+pub fn termination_flag() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(unix)]
+    for sig in [
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+        signal_hook::consts::SIGINT,
+    ] {
+        // A failure only means the default (immediate) behaviour stays.
+        let _ = signal_hook::flag::register(sig, std::sync::Arc::clone(&flag));
+    }
+    flag
+}
+
+#[cfg(all(test, unix))]
+mod termination_tests {
+    #[test]
+    fn a_hangup_sets_the_flag_instead_of_ending_the_process() {
+        let flag = super::termination_flag();
+        assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+        signal_hook::low_level::raise(signal_hook::consts::SIGHUP).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !flag.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+    }
+}
+
+/// Create a folder only the current user can enter (mode 0700 on Unix; the default elsewhere, where profiles are
+/// already per user). Fails when it exists, so nobody else's folder is ever reused.
+pub fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+#[cfg(all(test, unix))]
+mod private_dir_tests {
+    #[test]
+    fn the_folder_is_private_and_never_reused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mz-private-{}", std::process::id()));
+        super::create_private_dir(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(
+            super::create_private_dir(&dir).is_err(),
+            "an existing folder is not reused"
+        );
+        std::fs::remove_dir(&dir).unwrap();
+    }
+}
+
+/// Make a folder only the current user can enter, creating it when missing (mode 0700 on Unix). For data that stays,
+/// such as a browser profile with cookies.
+pub fn ensure_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Ask the system to kill a child process when this one dies, whatever the way (even `kill -9`). Linux only; elsewhere
+/// it does nothing and the child is stopped by its owner's normal shutdown.
+#[allow(unsafe_code)]
+pub fn die_with_parent(command: &mut std::process::Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: the closure runs in the child between fork and exec and only calls `prctl` and `getppid`, which
+        // are async-signal-safe and touch no memory shared with the parent.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                // The parent may have died before the call above took effect: then end at once.
+                if libc::getppid() == 1 {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = command;
+}
+
+#[cfg(all(test, unix))]
+mod ensure_dir_tests {
+    #[test]
+    fn an_existing_folder_is_made_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mz-ensure-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        super::ensure_private_dir(&dir).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        std::fs::remove_dir(&dir).unwrap();
+    }
+}

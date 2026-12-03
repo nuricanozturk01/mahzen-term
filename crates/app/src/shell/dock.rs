@@ -183,6 +183,21 @@ impl Shell {
         });
     }
 
+    /// `browser.open`: the real browser (`tf web`: Chrome renders the page) in a split pane; without Chrome it
+    /// falls back to the text browser. `text` opens the text browser (`tf browse`) directly.
+    pub(super) fn open_browser(&mut self, text: bool) {
+        let args = if text {
+            vec!["browse".into()]
+        } else {
+            vec!["web".into(), "--fallback".into()]
+        };
+        self.split_with(PaneKind::Terminal {
+            cwd: None,
+            shell: Some(tf_program()),
+            args,
+        });
+    }
+
     /// Open `loc` in the preferred editor in a split pane. Reports a problem when no editor is found.
     pub(super) fn open_in_editor(&mut self, loc: &Location) {
         // Documents and media are not text: they go to the viewers whatever editor is configured.

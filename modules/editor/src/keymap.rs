@@ -179,6 +179,8 @@ pub fn apply(buffer: &mut Buffer, command: &str) -> Applied {
         | "editor.toggle_comment"
         | "editor.goto_definition"
         | "editor.hover"
+        | "editor.rename"
+        | "editor.signature_help"
         | "editor.suggest" => Applied::NeedsUi,
         _ => Applied::Unknown,
     }
@@ -202,7 +204,7 @@ mod tests {
     #[test]
     fn the_embedded_table_is_valid_and_complete() {
         let k = Keymap::vscode();
-        assert_eq!(k.version, 1);
+        assert_eq!(k.version, 2);
         // Every command in the table is one the editor knows (a typo would make a key do nothing).
         let mut probe = Buffer::from_text("x");
         for c in k.commands() {
@@ -225,6 +227,8 @@ mod tests {
             ("Ctrl+Shift+K", "editor.delete_line"),
             ("Ctrl+/", "editor.toggle_comment"),
             ("F12", "editor.goto_definition"),
+            ("F2", "editor.rename"),
+            ("Ctrl+Shift+Space", "editor.signature_help"),
             ("Home", "editor.cursor_line_start"),
         ] {
             assert_eq!(k.resolve(&chord(keys)), Some(cmd), "{keys}");

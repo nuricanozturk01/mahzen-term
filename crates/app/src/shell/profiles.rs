@@ -107,9 +107,10 @@ impl Shell {
         let Some(dir) = profiles_dir() else {
             return Task::none();
         };
-        Task::perform(async move { cs::load_dir(&dir) }, |l| {
-            Message::ProfilesLoaded(l.profiles, l.problems)
-        })
+        crate::offload::task(
+            move || cs::load_dir(&dir),
+            |l| Message::ProfilesLoaded(l.profiles, l.problems),
+        )
     }
 
     /// After the focused pane changed folder: look for that project's `.mahzenterm/profile` off the UI thread.
@@ -127,8 +128,8 @@ impl Shell {
             return Task::none();
         }
         self.profile_cwd = Some(cwd.clone());
-        Task::perform(
-            async move {
+        crate::offload::task(
+            move || {
                 let found = cs::project_profile(&cwd);
                 (cwd, found)
             },

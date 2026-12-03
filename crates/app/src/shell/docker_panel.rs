@@ -32,7 +32,7 @@ impl Shell {
 
     fn docker_reload(&self) -> Task<Message> {
         let program = self.docker_program.clone();
-        Task::perform(async move { docker::fetch(&program) }, Message::DockerList)
+        crate::offload::task(move || docker::fetch(&program), Message::DockerList)
     }
 
     pub(super) fn on_docker_list(&mut self, r: Result<Vec<docker::Container>, String>) {
@@ -76,8 +76,8 @@ impl Shell {
         let program = self.docker_program.clone();
         match action {
             docker::Action::Refresh => self.docker_reload(),
-            docker::Action::Operate(op, id) => Task::perform(
-                async move { docker::operate(&program, op, &id) },
+            docker::Action::Operate(op, id) => crate::offload::task(
+                move || docker::operate(&program, op, &id),
                 Message::DockerDone,
             ),
             docker::Action::Logs(id) => {

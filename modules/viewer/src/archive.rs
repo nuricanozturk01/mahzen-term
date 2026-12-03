@@ -182,36 +182,54 @@ pub fn render_list(bytes: &[u8], path: &Path, opts: &Options) -> String {
             )
         }
     };
-    let files = entries.iter().filter(|e| !e.is_dir).count();
-    let size: u64 = entries.iter().map(|e| e.size).sum();
-    let packed: u64 = entries.iter().filter_map(|e| e.packed).sum();
     let kind = match format {
         Format::Zip => "zip",
         Format::Tar => "tar",
         Format::TarGz => "tar.gz",
         Format::SevenZ => "7z",
     };
-    let mut summary = format!("{kind}: {files} files, {} unpacked", human(size));
-    if format == Format::Zip && size > 0 {
-        summary.push_str(&format!(
+    let size: u64 = entries.iter().map(|e| e.size).sum();
+    let packed: u64 = entries.iter().filter_map(|e| e.packed).sum();
+    let note = if format == Format::Zip && size > 0 {
+        Some(format!(
             ", {} stored ({}%)",
             human(packed),
             packed * 100 / size
-        ));
+        ))
     } else if format == Format::TarGz {
-        summary.push_str(&format!(", {} compressed", human(bytes.len() as u64)));
+        Some(format!(", {} compressed", human(bytes.len() as u64)))
+    } else {
+        None
+    };
+    render_entries(kind, &entries, truncated, note.as_deref(), opts)
+}
+
+/// Render a listing (any source: the readers here or an external tool) as a table with a one-line summary.
+/// `note` is appended to the summary.
+pub fn render_entries(
+    kind: &str,
+    entries: &[Entry],
+    truncated: bool,
+    note: Option<&str>,
+    opts: &Options,
+) -> String {
+    let files = entries.iter().filter(|e| !e.is_dir).count();
+    let size: u64 = entries.iter().map(|e| e.size).sum();
+    let mut summary = format!("{kind}: {files} files, {} unpacked", human(size));
+    if let Some(n) = note {
+        summary.push_str(n);
     }
     if truncated {
         summary.push_str("  (listing cut short)");
     }
     let mut rows = vec![vec!["Size".to_owned(), "Name".to_owned(), "".to_owned()]];
-    for e in &entries {
-        let mut note = String::new();
+    for e in entries {
+        let mut flags = String::new();
         if e.unsafe_path() {
-            note.push_str("unsafe path ");
+            flags.push_str("unsafe path ");
         }
         if e.encrypted {
-            note.push_str("encrypted");
+            flags.push_str("encrypted");
         }
         rows.push(vec![
             if e.is_dir {
@@ -224,7 +242,7 @@ pub fn render_list(bytes: &[u8], path: &Path, opts: &Options) -> String {
             } else {
                 e.name.clone()
             },
-            note.trim().to_owned(),
+            flags.trim().to_owned(),
         ]);
     }
     format!(

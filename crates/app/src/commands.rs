@@ -51,6 +51,8 @@ pub mod id {
     pub const PALETTE_OPEN: &str = "palette.open";
     pub const WIDGETS_PICK: &str = "widgets.pick";
     pub const KEYS_EDIT: &str = "keys.edit";
+    pub const BROWSER_OPEN: &str = "browser.open";
+    pub const BROWSER_TEXT: &str = "browser.text";
     pub const PROMPT_PREV: &str = "terminal.prompt_prev";
     pub const PROMPT_NEXT: &str = "terminal.prompt_next";
     pub const SEARCH_OPEN: &str = "search.open";
@@ -140,6 +142,9 @@ pub fn builtin_registry(themes: &Themes) -> Registry {
             .when("panes.multiple"),
         CommandSpec::new(PALETTE_OPEN, "Show Command Palette", "View").key("Ctrl+Shift+P"),
         CommandSpec::new(KEYS_EDIT, "Keyboard Shortcuts...", "View").key("Ctrl+K Ctrl+S"),
+        CommandSpec::new(BROWSER_OPEN, "Browser: Open...", "Browser").key("Ctrl+Alt+B"),
+        CommandSpec::new(BROWSER_TEXT, "Browser: Open Text Browser", "Browser")
+            .key("Ctrl+Alt+Shift+B"),
         CommandSpec::new(WIDGETS_PICK, "Widgets: Choose a Widget...", "Widgets").key("Ctrl+Alt+W"),
         CommandSpec::new(PROMPT_PREV, "Jump to Previous Prompt", "Terminal").key("Ctrl+Shift+Up"),
         CommandSpec::new(PROMPT_NEXT, "Jump to Next Prompt", "Terminal").key("Ctrl+Shift+Down"),
@@ -262,7 +267,25 @@ mod tests {
         let r = builtin_registry(&themes);
         assert_eq!(
             r.len(),
-            36 + 2 + 1 + 7 + 7 + 1 + 2 + 5 + 9 + 9 + 4 + 2 + 1 + 1 + 1 + 1 + 1 + themes.all().len()
+            36 + 2
+                + 1
+                + 7
+                + 7
+                + 1
+                + 2
+                + 5
+                + 9
+                + 9
+                + 4
+                + 2
+                + 1
+                + 1
+                + 1
+                + 1
+                + 1
+                + 1
+                + 1
+                + themes.all().len()
         );
         let (_, issues) = Keymap::build(&r, &[]);
         assert!(issues.is_empty(), "{issues:?}");

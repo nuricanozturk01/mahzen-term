@@ -250,11 +250,11 @@ Her komutun kısayolu hem **config dosyasından** (`[[keys]]`, zaten var) hem **
   canlı yeniden yüklenir. "Varsayılana dön" komutu da bulunur.
 - Yeni her komut otomatik olarak listede çıkar (kayıt defterinden); modül komutları da dahil.
 
-### 5.9 browser (terminal içi tarayıcı) — planlandı
+### 5.9 browser (terminal içi tarayıcı) — aşama 1 yapıldı (`tf browse`, `docs/modules/browser.md`)
 Kullanıcı isteği: terminalin içinde çalışan bir tarayıcı. Panel yüzeyi olarak (kart/sekme/pencere) açılır, `Ctrl+Shift+P` → "Browser: Open URL".
 - **Aşama 1 (metin tarayıcı):** `reqwest`(rustls)+`html5ever`/`scraper` ile sayfayı alıp okunabilir metne çevirir (başlık, bağlantı numaraları, formlar yok);
   bağlantılar numara/Tab ile gezilir, geri/ileri, yer imi. Görseller Kitty/iTerm2 grafikleriyle (`tf img` yolu). JS çalışmaz.
-- **Aşama 2 (tam sayfa):** harici bir motoru ekran görüntüsü akışıyla gösterme (ör. kullanıcının `chromium --headless` / `lightpanda`'sı);
+- **Aşama 2 (tam sayfa) — YAPILDI: `tf web`** (docs/modules/browser.md). Orijinal not: harici bir motoru ekran görüntüsü akışıyla gösterme (ör. kullanıcının `chromium --headless` / `lightpanda`'sı);
   fare/klavye olayları motora iletilir. Varsayılan KAPALI, kullanıcı açıkça etkinleştirir ve komut gösterilir.
 - Güvenlik: yalnız https/http; indirme yok (indirme onaylı, sha256 ayrı akış); çerez/oturum varsayılan kalıcı değil; `file://` ve yerel ağ adresleri
   varsayılan engelli (SSRF), sayfa içeriği güvenilmez girdi (boyut/zaman sınırı), kaçış dizisi temizlenir.

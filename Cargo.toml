@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/OWNER/mahzenterm"
+repository = "https://github.com/nuricanozturk01/mahzen-term"
 
 [workspace.dependencies]
 # Default features off: the CPU renderer (tiny-skia) is the default; GPU is opt-in via the app's `gpu` feature.

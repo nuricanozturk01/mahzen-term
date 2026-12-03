@@ -107,8 +107,8 @@ impl Shell {
         }
         self.kube_asked = true;
         let program = self.kube_settings.program().to_owned();
-        Task::perform(
-            async move { query(&program, Mode::Contexts, Some(kube::config_view())) },
+        crate::offload::task(
+            move || query(&program, Mode::Contexts, Some(kube::config_view())),
             |r| {
                 Message::KubeConfigLoaded(r.and_then(|d| match d {
                     KubeData::Contexts(c) => Ok(c),
@@ -172,9 +172,10 @@ impl Shell {
             }
             return Task::none();
         }
-        Task::perform(async move { query(&program, mode, args) }, move |r| {
-            Message::KubeLoaded(mode, r)
-        })
+        crate::offload::task(
+            move || query(&program, mode, args),
+            move |r| Message::KubeLoaded(mode, r),
+        )
     }
 
     pub(super) fn on_kube_loaded(&mut self, mode: Mode, r: Result<KubeData, String>) {
@@ -332,8 +333,8 @@ impl Shell {
             Mode::Deployments => scope.as_ref().and_then(kube::get_deployments),
             _ => scope.as_ref().and_then(kube::get_pods),
         };
-        Task::perform(
-            async move {
+        crate::offload::task(
+            move || {
                 kube::run(&program, &args)?;
                 query(&program, reload, list)
             },
@@ -348,8 +349,8 @@ impl Shell {
             return Task::none();
         };
         let program = self.kube_settings.program().to_owned();
-        Task::perform(
-            async move {
+        crate::offload::task(
+            move || {
                 kube::run(&program, &args)?;
                 query(&program, Mode::Contexts, Some(kube::config_view()))
             },

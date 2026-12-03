@@ -7,6 +7,7 @@ mod input;
 mod keyfile;
 mod layout;
 mod live;
+mod offload;
 mod palette;
 mod search;
 mod sessions;

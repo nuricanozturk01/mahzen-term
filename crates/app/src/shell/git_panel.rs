@@ -46,8 +46,8 @@ impl Shell {
 
     /// Re-read the changed files and the branch name.
     fn git_reload(&self, root: PathBuf) -> Task<Message> {
-        Task::perform(
-            async move {
+        crate::offload::task(
+            move || {
                 let entries = git::entries(&root);
                 let branch = git::fetch(&root)
                     .ok()
@@ -115,9 +115,7 @@ impl Shell {
         let Some(root) = self.git_panel.as_ref().map(|p| p.root.clone()) else {
             return Task::none();
         };
-        let done = |f: Box<dyn FnOnce() -> Done + Send>| {
-            Task::perform(async move { f() }, Message::GitDone)
-        };
+        let done = |f: Box<dyn FnOnce() -> Done + Send>| crate::offload::task(f, Message::GitDone);
         match action {
             git::Action::Stage(paths) => done(Box::new(move || {
                 git::stage(&root, &paths).map(|()| "staged".into())
@@ -136,7 +134,7 @@ impl Shell {
             git::Action::Pull => done(Box::new(move || git::pull(&root))),
             git::Action::Refresh => done(Box::new(|| Ok("refreshed".into()))),
             git::Action::LoadBranches => {
-                Task::perform(async move { git::branches(&root) }, Message::GitBranches)
+                crate::offload::task(move || git::branches(&root), Message::GitBranches)
             }
             git::Action::Diff(e) => {
                 if e.is_untracked() {

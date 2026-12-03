@@ -1,7 +1,7 @@
 # The default editor keymap: Visual Studio Code's. It is part of MahzenTerm's contract: a snapshot test fails when any
 # line below changes, so a binding cannot move by accident. Changing one needs a new `version`, an updated snapshot
 # and a note in the changelog. Your own bindings live in config.toml ([[keys]]) and are never overwritten by an update.
-version = 1
+version = 2
 
 [[bindings]]
 keys = "Ctrl+S"
@@ -69,6 +69,12 @@ command = "editor.goto_definition"
 [[bindings]]
 keys = "Ctrl+Space"
 command = "editor.suggest"
+[[bindings]]
+keys = "Ctrl+Shift+Space"
+command = "editor.signature_help"
+[[bindings]]
+keys = "F2"
+command = "editor.rename"
 [[bindings]]
 keys = "Ctrl+Alt+I"
 command = "editor.hover"

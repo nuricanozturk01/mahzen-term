@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use iced::futures::channel::mpsc;
 use iced::Task;
-use mahzenterm_editor::{CompletionItem, Diagnostic, Severity};
+use mahzenterm_editor::{Auto, CompletionItem, Diagnostic, Mode, Severity, SignatureHint};
 use mahzenterm_lsp as lsp;
 
 use super::finder::project_root;
@@ -27,6 +27,31 @@ pub(super) enum Ask {
     Definition,
     Hover,
     Completion,
+    Signature,
+    Rename,
+    /// Suggestions after typing; the number is the editor's key counter when asked (an older answer is dropped).
+    AutoCompletion(u64),
+    /// The call being typed, same idea.
+    AutoSignature(u64),
+}
+
+impl Ask {
+    /// Asked by typing, not by a key press: no "asking..." message, no complaint when nothing comes back.
+    fn automatic(self) -> bool {
+        matches!(self, Ask::AutoCompletion(_) | Ask::AutoSignature(_))
+    }
+}
+
+/// How long typing must pause before suggestions are asked for.
+const AUTO_AFTER: Duration = Duration::from_millis(140);
+/// Most file names listed in a confirmation question.
+const LISTED_FILES: usize = 3;
+
+/// A rename waiting for a yes: the project folder and the changes the server proposed.
+#[derive(Debug)]
+pub(super) struct PendingRename {
+    root: PathBuf,
+    files: Vec<lsp::FileEdit>,
 }
 
 /// Per-file sync state.
@@ -36,6 +61,15 @@ pub(super) struct Doc {
     /// Hash of the text the server last saw.
     pub sent: u64,
     pub flush_pending: bool,
+}
+
+/// Whether a request made at counter `seq` still matches the editor. Suggestions belong to one exact position, so any
+/// later key makes them stale; a signature belongs to the call being typed, so only a newer `(` or `,` does.
+fn auto_is_current(state: &mahzenterm_editor::EditorState, auto: Auto, seq: u64) -> bool {
+    match auto {
+        Auto::Complete => state.key_seq == seq,
+        Auto::Signature => state.signature_trigger == seq,
+    }
 }
 
 fn hash_text(text: &str) -> u64 {
@@ -117,9 +151,7 @@ impl Shell {
             }
             doc.flush_pending = true;
             tasks.push(Task::perform(
-                async {
-                    std::thread::sleep(FLUSH_AFTER);
-                },
+                crate::offload::sleep(FLUSH_AFTER),
                 move |()| Message::LspFlush(key),
             ));
         }
@@ -156,9 +188,11 @@ impl Shell {
             self.lsp_clients.get(lang),
             p.state.buffer.path().map(Path::to_path_buf),
         ) else {
-            p.state.notice = Some(format!(
-                "no language server for {lang}: set [modules.lsp.servers.{lang}] command"
-            ));
+            if !ask.automatic() {
+                p.state.notice = Some(format!(
+                    "no language server for {lang}: set [modules.lsp.servers.{lang}] command"
+                ));
+            }
             return;
         };
         let (line, col) = p.state.buffer.line_col(p.state.buffer.cursor());
@@ -177,10 +211,271 @@ impl Shell {
         let id = match ask {
             Ask::Definition => client.definition(&path, line, at),
             Ask::Hover => client.hover(&path, line, at),
-            Ask::Completion => client.completion(&path, line, at),
+            Ask::Completion | Ask::AutoCompletion(_) => client.completion(&path, line, at),
+            Ask::Signature | Ask::AutoSignature(_) => client.signature_help(&path, line, at),
+            Ask::Rename => return,
         };
         self.lsp_pending.insert((lang.to_owned(), id), (key, ask));
+        if !ask.automatic() {
+            p.state.notice = Some("asking the language server...".into());
+        }
+    }
+
+    /// After a key: if typing asked for suggestions or a signature, ask once typing pauses.
+    pub(super) fn lsp_auto_schedule(&mut self, key: PaneKey) -> Task<Message> {
+        let Some(p) = self.editors.get_mut(&key) else {
+            return Task::none();
+        };
+        let Some((auto, seq)) = p.state.take_auto() else {
+            return Task::none();
+        };
+        // Nothing is asked of a language that has no running server (and nothing is said about it).
+        if !self.lsp_clients.contains_key(p.state.lang) {
+            return Task::none();
+        }
+        Task::perform(crate::offload::sleep(AUTO_AFTER), move |()| {
+            Message::LspAuto(key, auto, seq)
+        })
+    }
+
+    /// The pause is over: ask, unless the user kept typing (the next pause asks instead).
+    pub(super) fn on_lsp_auto(&mut self, key: PaneKey, auto: Auto, seq: u64) {
+        if !self
+            .editors
+            .get(&key)
+            .is_some_and(|p| auto_is_current(&p.state, auto, seq))
+        {
+            return;
+        }
+        self.lsp_request(
+            key,
+            match auto {
+                Auto::Complete => Ask::AutoCompletion(seq),
+                Auto::Signature => Ask::AutoSignature(seq),
+            },
+        );
+    }
+
+    /// F2: ask the server for the changes that rename the symbol at the cursor.
+    pub(super) fn lsp_rename(&mut self, key: PaneKey, new_name: &str) {
+        let Some(p) = self.editors.get_mut(&key) else {
+            return;
+        };
+        let lang = p.state.lang;
+        let (Some(client), Some(path)) = (
+            self.lsp_clients.get(lang),
+            p.state.buffer.path().map(Path::to_path_buf),
+        ) else {
+            p.state.notice = Some(format!(
+                "no language server for {lang}: set [modules.lsp.servers.{lang}] command"
+            ));
+            return;
+        };
+        let (line, col) = p.state.buffer.line_col(p.state.buffer.cursor());
+        let text = p.state.buffer.line(line);
+        let all = p.state.buffer.text();
+        if let Some(doc) = self.lsp_docs.get_mut(&key) {
+            let hash = hash_text(&all);
+            if hash != doc.sent {
+                doc.sent = hash;
+                doc.version += 1;
+                client.did_change(&path, doc.version, &all);
+            }
+        }
+        let id = client.rename(&path, line, lsp::utf16_col(&text, col), new_name);
+        self.lsp_pending
+            .insert((lang.to_owned(), id), (key, Ask::Rename));
         p.state.notice = Some("asking the language server...".into());
+    }
+
+    /// The server proposed changes for a rename: apply them, or ask first when files on disk would change.
+    fn on_rename_edits(&mut self, key: PaneKey, result: &serde_json::Value) {
+        let notice = |s: &mut Shell, text: String| {
+            if let Some(p) = s.editors.get_mut(&key) {
+                p.state.notice = Some(text);
+                p.state.revision = p.state.revision.wrapping_add(1);
+            }
+        };
+        let files = match lsp::parse_workspace_edit(result) {
+            Ok(f) if f.is_empty() => return notice(self, "nothing to rename here".into()),
+            Ok(f) => f,
+            Err(e) => return notice(self, format!("rename refused: {e}")),
+        };
+        let Some(root) = self
+            .editors
+            .get(&key)
+            .and_then(|p| p.state.buffer.path().map(Path::to_path_buf))
+            .map(|f| project_root(f.parent().unwrap_or(Path::new("."))))
+            .and_then(|r| std::fs::canonicalize(r).ok())
+        else {
+            return;
+        };
+        let closed: Vec<&lsp::FileEdit> = files
+            .iter()
+            .filter(|f| self.editor_keys_for(&f.path).is_empty())
+            .collect();
+        for f in &closed {
+            let inside = std::fs::canonicalize(&f.path).is_ok_and(|c| c.starts_with(&root));
+            if !inside {
+                return notice(
+                    self,
+                    format!(
+                        "rename refused: it would change {}, outside the project",
+                        f.path.display()
+                    ),
+                );
+            }
+        }
+        if closed.is_empty() {
+            let msg = self.apply_rename(&root, &files);
+            return notice(self, msg);
+        }
+        let names: Vec<String> = closed
+            .iter()
+            .take(LISTED_FILES)
+            .map(|f| {
+                f.path
+                    .strip_prefix(&root)
+                    .unwrap_or(&f.path)
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        let more = closed.len().saturating_sub(LISTED_FILES);
+        let list = if more > 0 {
+            format!("{} and {more} more", names.join(", "))
+        } else {
+            names.join(", ")
+        };
+        let question = format!(
+            "rename changes {} file(s) on disk that are not open ({list}); apply?",
+            closed.len()
+        );
+        self.rename_pending
+            .insert(key, PendingRename { root, files });
+        if let Some(p) = self.editors.get_mut(&key) {
+            p.state.mode = Mode::Confirm(question);
+            p.state.revision = p.state.revision.wrapping_add(1);
+        }
+    }
+
+    /// The answer to the question above.
+    pub(super) fn on_rename_confirm(&mut self, key: PaneKey, yes: bool) {
+        let Some(pending) = self.rename_pending.remove(&key) else {
+            return;
+        };
+        let msg = if yes {
+            self.apply_rename(&pending.root, &pending.files)
+        } else {
+            "rename cancelled".to_owned()
+        };
+        if let Some(p) = self.editors.get_mut(&key) {
+            p.state.notice = Some(msg);
+            p.state.revision = p.state.revision.wrapping_add(1);
+        }
+    }
+
+    /// Editor panes that show `path`.
+    fn editor_keys_for(&self, path: &Path) -> Vec<PaneKey> {
+        let want = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.editors
+            .iter()
+            .filter(|(_, p)| {
+                p.state
+                    .buffer
+                    .path()
+                    .is_some_and(|b| b == path || std::fs::canonicalize(b).is_ok_and(|c| c == want))
+            })
+            .map(|(k, _)| *k)
+            .collect()
+    }
+
+    /// Make the changes. Everything is checked first (every edit must fit its file and none may overlap), so a bad
+    /// answer changes nothing. Open files change in the editor (undoable, not saved); the others are written.
+    fn apply_rename(&mut self, root: &Path, files: &[lsp::FileEdit]) -> String {
+        enum Target {
+            Open(Vec<PaneKey>),
+            Disk(String, std::fs::Permissions),
+        }
+        let mut plan: Vec<(&lsp::FileEdit, Target, Option<String>)> = Vec::new();
+        for f in files {
+            let keys = self.editor_keys_for(&f.path);
+            if let Some(k) = keys.first() {
+                let text = self.editors[k].state.buffer.text();
+                if let Err(e) = lsp::apply_edits(&text, &f.edits) {
+                    return format!("rename refused for {}: {e}", f.path.display());
+                }
+                plan.push((f, Target::Open(keys), None));
+                continue;
+            }
+            let checked = std::fs::canonicalize(&f.path)
+                .map_err(|e| e.to_string())
+                .and_then(|c| {
+                    if !c.starts_with(root) {
+                        return Err("outside the project".to_owned());
+                    }
+                    let meta = std::fs::metadata(&c).map_err(|e| e.to_string())?;
+                    if !meta.is_file() || meta.len() > mahzenterm_editor::MAX_FILE_BYTES {
+                        return Err("not a regular file this editor opens".to_owned());
+                    }
+                    let text = std::fs::read_to_string(&c).map_err(|e| e.to_string())?;
+                    let new = lsp::apply_edits(&text, &f.edits)?;
+                    Ok((c, new, meta.permissions(), text))
+                });
+            match checked {
+                Ok((c, new, perms, text)) => {
+                    drop(text);
+                    plan.push((f, Target::Disk(new, perms), Some(c.display().to_string())));
+                }
+                Err(e) => return format!("rename refused for {}: {e}", f.path.display()),
+            }
+        }
+        let (mut in_editors, mut on_disk) = (0usize, 0usize);
+        for (f, target, canon) in plan {
+            match target {
+                Target::Open(keys) => {
+                    // Every pane on this file gets the same changes, last position first so earlier ones hold still.
+                    let mut edits = f.edits.clone();
+                    edits.sort_by_key(|e| std::cmp::Reverse((e.start, e.end)));
+                    for k in keys {
+                        if let Some(p) = self.editors.get_mut(&k) {
+                            for e in &edits {
+                                let at = |line: usize, utf16: usize| {
+                                    let (start, end) = p.state.buffer.line_range(
+                                        line.min(p.state.buffer.line_count().saturating_sub(1)),
+                                    );
+                                    let text = p.state.buffer.line(line);
+                                    (start + lsp::char_col(&text, utf16)).min(end)
+                                };
+                                let (a, b) = (at(e.start.0, e.start.1), at(e.end.0, e.end.1));
+                                p.state.buffer.replace_range(a, b, &e.new_text);
+                            }
+                            p.state.revision = p.state.revision.wrapping_add(1);
+                        }
+                    }
+                    in_editors += 1;
+                }
+                Target::Disk(new, perms) => {
+                    let path = PathBuf::from(canon.unwrap_or_default());
+                    let tmp = path.with_extension("mahzenterm-rename");
+                    let written = std::fs::write(&tmp, new)
+                        .and_then(|()| std::fs::set_permissions(&tmp, perms))
+                        .and_then(|()| std::fs::rename(&tmp, &path));
+                    if let Err(e) = written {
+                        let _ = std::fs::remove_file(&tmp);
+                        return format!(
+                            "rename stopped at {}: {e} ({in_editors} open file(s) and {on_disk} on disk were changed)",
+                            path.display()
+                        );
+                    }
+                    on_disk += 1;
+                }
+            }
+        }
+        let n: usize = files.iter().map(|f| f.edits.len()).sum();
+        format!(
+            "renamed {n} place(s): {in_editors} open file(s) changed (not saved), {on_disk} file(s) written"
+        )
     }
 
     /// An answer arrived: show it where it was asked for (the file may have been closed meanwhile).
@@ -188,10 +483,38 @@ impl Shell {
         let Some((key, ask)) = self.lsp_pending.remove(&(lang, request)) else {
             return;
         };
-        if let Some(p) = self.editors.get_mut(&key) {
-            p.state.notice = None;
+        if !ask.automatic() {
+            if let Some(p) = self.editors.get_mut(&key) {
+                p.state.notice = None;
+            }
         }
         match ask {
+            Ask::Rename => self.on_rename_edits(key, result),
+            Ask::AutoCompletion(seq) | Ask::AutoSignature(seq)
+                if !self.editors.get(&key).is_some_and(|p| {
+                    let auto = if matches!(ask, Ask::AutoSignature(_)) {
+                        Auto::Signature
+                    } else {
+                        Auto::Complete
+                    };
+                    auto_is_current(&p.state, auto, seq)
+                }) => {}
+            Ask::Signature | Ask::AutoSignature(_) => {
+                let hint = lsp::parse_signature_help(result).map(|s| SignatureHint {
+                    label: s.label,
+                    active: s.active,
+                    doc: s.doc,
+                });
+                if let Some(p) = self.editors.get_mut(&key) {
+                    match hint {
+                        Some(h) => p.state.show_signature(h),
+                        None if ask == Ask::Signature => {
+                            p.state.notice = Some("no call to show here".into());
+                        }
+                        None => {}
+                    }
+                }
+            }
             Ask::Definition => {
                 let locations = lsp::parse_locations(result);
                 match locations.first() {
@@ -216,7 +539,7 @@ impl Shell {
                     p.state.show_hover(lsp::parse_hover(result));
                 }
             }
-            Ask::Completion => {
+            Ask::Completion | Ask::AutoCompletion(_) => {
                 if let Some(p) = self.editors.get_mut(&key) {
                     let items = lsp::parse_completions(result)
                         .into_iter()
@@ -226,7 +549,11 @@ impl Shell {
                             insert: c.insert,
                         })
                         .collect();
-                    p.state.show_completions(items);
+                    if ask.automatic() {
+                        p.state.show_completions_quiet(items);
+                    } else {
+                        p.state.show_completions(items);
+                    }
                 }
             }
         }
@@ -451,5 +778,275 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("stopped"));
+    }
+
+    fn edit_json(path: &Path, line: usize, from: usize, to: usize, new: &str) -> serde_json::Value {
+        serde_json::json!({"textDocument": {"uri": lsp::path_to_uri(path), "version": 1},
+            "edits": [{"range": {"start": {"line": line, "character": from}, "end": {"line": line, "character": to}}, "newText": new}]})
+    }
+
+    fn respond(s: &mut Shell, key: PaneKey, ask: Ask, id: i64, result: serde_json::Value) {
+        s.lsp_pending.insert(("rust".into(), id), (key, ask));
+        s.on_lsp_event(lsp::Event::Response {
+            lang: "rust".into(),
+            request: id,
+            result,
+        });
+    }
+
+    #[test]
+    fn automatic_suggestions_show_only_for_the_position_they_were_asked_at() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = super::super::tests::shell();
+        let (key, _) = open(&mut s, d.path(), "a.rs", "ve");
+        s.editors.get_mut(&key).unwrap().state.goto(1, 3);
+        let seq = s.editors[&key].state.key_seq;
+        let items = serde_json::json!([{"label": "vec!"}, {"label": "value"}]);
+        respond(&mut s, key, Ask::AutoCompletion(seq), 1, items.clone());
+        assert!(s.editors[&key].state.completion.is_some());
+        assert_eq!(s.editors[&key].state.notice, None, "asking was silent");
+        // The user typed on in the meantime: the old answer is dropped.
+        let mut s2 = super::super::tests::shell();
+        let (key2, _) = open(&mut s2, d.path(), "b.rs", "ve");
+        s2.editors.get_mut(&key2).unwrap().state.goto(1, 3);
+        let old = s2.editors[&key2].state.key_seq;
+        s2.editors.get_mut(&key2).unwrap().state.type_text("c");
+        respond(&mut s2, key2, Ask::AutoCompletion(old), 2, items);
+        assert!(s2.editors[&key2].state.completion.is_none());
+        // An empty automatic answer says nothing; a manual one does.
+        let now = s2.editors[&key2].state.key_seq;
+        respond(
+            &mut s2,
+            key2,
+            Ask::AutoCompletion(now),
+            3,
+            serde_json::json!([]),
+        );
+        assert_eq!(s2.editors[&key2].state.notice, None);
+        respond(&mut s2, key2, Ask::Completion, 4, serde_json::json!([]));
+        assert_eq!(
+            s2.editors[&key2].state.notice.as_deref(),
+            Some("no suggestions")
+        );
+    }
+
+    #[test]
+    fn signature_answers_show_the_active_parameter() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = super::super::tests::shell();
+        let (key, _) = open(&mut s, d.path(), "a.rs", "add(1, ");
+        s.editors.get_mut(&key).unwrap().state.goto(1, 8);
+        let answer = serde_json::json!({"signatures": [{"label": "fn add(a: i32, b: i32)", "parameters": [{"label": "a: i32"}, {"label": "b: i32"}], "activeParameter": 1}]});
+        // As typed: `(` asked, then more keys (the space after a comma) came before the answer.
+        let st = &mut s.editors.get_mut(&key).unwrap().state;
+        st.type_text(",");
+        let (_, seq) = st.take_auto().unwrap();
+        st.type_text(" ");
+        respond(&mut s, key, Ask::AutoSignature(seq), 1, answer.clone());
+        let hint = s.editors[&key].state.signature.clone().unwrap();
+        assert_eq!(hint.active.as_deref(), Some("b: i32"));
+        // Stale answers are dropped; a manual ask with nothing to show says so.
+        s.editors.get_mut(&key).unwrap().state.signature = None;
+        // A newer `,` replaced that request: the older answer is dropped.
+        let st = &mut s.editors.get_mut(&key).unwrap().state;
+        st.type_text(",");
+        st.take_auto();
+        respond(&mut s, key, Ask::AutoSignature(seq), 2, answer);
+        assert!(s.editors[&key].state.signature.is_none());
+        respond(&mut s, key, Ask::Signature, 3, serde_json::Value::Null);
+        assert_eq!(
+            s.editors[&key].state.notice.as_deref(),
+            Some("no call to show here")
+        );
+    }
+
+    #[test]
+    fn a_signature_request_survives_the_space_typed_after_a_comma() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = super::super::tests::shell();
+        let (key, _) = open(&mut s, d.path(), "a.rs", "add(1");
+        s.editors.get_mut(&key).unwrap().state.goto(1, 6);
+        let st = &mut s.editors.get_mut(&key).unwrap().state;
+        st.type_text(",");
+        let (auto, seq) = st.take_auto().unwrap();
+        st.type_text(" ");
+        assert!(auto_is_current(st, auto, seq), "the call is the same");
+        st.type_text("(");
+        st.take_auto();
+        assert!(!auto_is_current(st, auto, seq), "a newer `(` replaces it");
+        // Suggestions are exact: any key after the request makes them stale.
+        st.type_text("a");
+        let (auto, seq) = st.take_auto().unwrap();
+        assert!(auto_is_current(st, auto, seq));
+        st.type_text("b");
+        assert!(!auto_is_current(st, auto, seq));
+    }
+
+    #[test]
+    fn a_rename_inside_open_files_changes_the_editor_and_can_be_undone() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = super::super::tests::shell();
+        let (key, path) = open(
+            &mut s,
+            d.path(),
+            "a.rs",
+            "let \u{1f600}total = 1;\nuse(total);\n",
+        );
+        // `total` is at UTF-16 columns 6..11 on line 0 (the emoji takes two units) and 4..9 on line 1.
+        let changes = serde_json::json!({"documentChanges": [
+            {"textDocument": {"uri": lsp::path_to_uri(&path), "version": 1}, "edits": [
+                {"range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 9}}, "newText": "sum"},
+                {"range": {"start": {"line": 0, "character": 6}, "end": {"line": 0, "character": 11}}, "newText": "sum"}]}]});
+        respond(&mut s, key, Ask::Rename, 1, changes);
+        let p = &s.editors[&key].state;
+        assert_eq!(p.buffer.text(), "let \u{1f600}sum = 1;\nuse(sum);\n");
+        assert!(
+            p.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("renamed 2 place(s)"),
+            "{:?}",
+            p.notice
+        );
+        assert!(p.buffer.is_dirty(), "open files are changed, not saved");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "let \u{1f600}total = 1;\nuse(total);\n"
+        );
+        // Undo brings the old name back (one step per place, so it takes a few presses at most).
+        for _ in 0..4 {
+            s.editors.get_mut(&key).unwrap().state.run("editor.undo");
+        }
+        assert_eq!(
+            s.editors[&key].state.buffer.text(),
+            "let \u{1f600}total = 1;\nuse(total);\n"
+        );
+        assert!(!s.editors[&key].state.buffer.is_dirty());
+    }
+
+    #[test]
+    fn a_rename_touching_closed_files_asks_first_and_writes_only_on_yes() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = super::super::tests::shell();
+        let (key, path) = open(&mut s, d.path(), "a.rs", "fn old() {}\n");
+        let other = std::fs::canonicalize(d.path()).unwrap().join("b.rs");
+        std::fs::write(&other, "old();\n").unwrap();
+        let changes = |new: &str| {
+            serde_json::json!({"documentChanges": [
+                edit_json(&path, 0, 3, 6, new), edit_json(&other, 0, 0, 3, new)]})
+        };
+        // No: nothing changes anywhere.
+        respond(&mut s, key, Ask::Rename, 1, changes("fresh"));
+        let Mode::Confirm(q) = s.editors[&key].state.mode.clone() else {
+            panic!("a question was expected");
+        };
+        assert!(q.contains("b.rs") && q.contains("1 file"), "{q}");
+        s.on_rename_confirm(key, false);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "old();\n");
+        assert_eq!(s.editors[&key].state.buffer.text(), "fn old() {}\n");
+        assert_eq!(
+            s.editors[&key].state.notice.as_deref(),
+            Some("rename cancelled")
+        );
+        // Yes: the open file changes in the editor, the other on disk, permissions kept.
+        let mode_before = std::fs::metadata(&other).unwrap().permissions();
+        respond(&mut s, key, Ask::Rename, 2, changes("fresh"));
+        s.on_rename_confirm(key, true);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "fresh();\n");
+        assert_eq!(
+            std::fs::metadata(&other).unwrap().permissions(),
+            mode_before
+        );
+        assert_eq!(s.editors[&key].state.buffer.text(), "fn fresh() {}\n");
+        assert!(s.rename_pending.is_empty());
+        let leftovers: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 2, "no temporary files left: {leftovers:?}");
+    }
+
+    #[test]
+    fn a_rename_the_server_gets_wrong_changes_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mut s = super::super::tests::shell();
+        let (key, path) = open(&mut s, d.path(), "a.rs", "fn old() {}\n");
+        let theirs = outside.path().join("secret.rs");
+        std::fs::write(&theirs, "keep\n").unwrap();
+        // A file outside the project is refused before anything happens.
+        respond(
+            &mut s,
+            key,
+            Ask::Rename,
+            1,
+            serde_json::json!({"documentChanges": [edit_json(&path, 0, 3, 6, "x"), edit_json(&theirs, 0, 0, 4, "gone")]}),
+        );
+        assert!(s.editors[&key]
+            .state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("outside the project"));
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "keep\n");
+        assert_eq!(s.editors[&key].state.buffer.text(), "fn old() {}\n");
+        // Overlapping edits, edits past the end, and file operations are refused whole.
+        let overlap = serde_json::json!({"documentChanges": [{"textDocument": {"uri": lsp::path_to_uri(&path), "version": 1}, "edits": [
+            {"range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 6}}, "newText": "a"},
+            {"range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 7}}, "newText": "b"}]}]});
+        respond(&mut s, key, Ask::Rename, 2, overlap);
+        assert!(s.editors[&key]
+            .state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("overlap"));
+        respond(
+            &mut s,
+            key,
+            Ask::Rename,
+            3,
+            serde_json::json!({"documentChanges": [{"kind": "delete", "uri": lsp::path_to_uri(&path)}]}),
+        );
+        assert!(s.editors[&key]
+            .state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("rename refused"));
+        respond(&mut s, key, Ask::Rename, 4, serde_json::Value::Null);
+        assert_eq!(
+            s.editors[&key].state.notice.as_deref(),
+            Some("nothing to rename here")
+        );
+        assert_eq!(s.editors[&key].state.buffer.text(), "fn old() {}\n");
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn rename_without_a_running_server_explains_itself() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = super::super::tests::shell();
+        let (key, _) = open(&mut s, d.path(), "a.rs", "fn old() {}\n");
+        s.lsp_rename(key, "new");
+        assert!(s.editors[&key]
+            .state
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("modules.lsp.servers.rust"));
+        // Typing never complains: no server, no request, no message.
+        s.editors.get_mut(&key).unwrap().state.type_text("x");
+        let _ = s.lsp_auto_schedule(key);
+        assert_eq!(
+            s.editors[&key]
+                .state
+                .notice
+                .as_deref()
+                .map(|n| n.contains("language server")),
+            Some(true),
+            "the earlier message stays; nothing new was added"
+        );
     }
 }

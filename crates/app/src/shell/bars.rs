@@ -604,15 +604,18 @@ impl Shell {
     pub(super) fn status_bar(&self) -> Element<'_, Message> {
         let t = self.tokens;
         let sb = &self.bars.statusbar;
-        // Equal flexible gaps on both sides of the centre group: it never overlaps the sides, and sits in the
-        // middle whenever they are of similar width.
+        // The sides keep their natural width. The centre group takes what is left, is centred in it and is clipped to
+        // it, so on a narrow window it shrinks (and may vanish) instead of running over the groups beside it.
+        let centre = container(self.group(&sb.center, 14.0))
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .clip(true);
         let bar = row![
             self.group(&sb.left, 14.0),
-            Space::new().width(Length::Fill),
-            self.group(&sb.center, 14.0),
-            Space::new().width(Length::Fill),
-            self.group(&sb.right, 14.0),
+            centre,
+            self.group(&sb.right, 14.0)
         ]
+        .spacing(14.0)
         .align_y(Alignment::Center);
         column![
             chrome::hairline(Length::Fill, t.border),

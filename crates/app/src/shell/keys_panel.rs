@@ -236,8 +236,8 @@ impl Shell {
             return Task::none();
         };
         let command = command.to_owned();
-        Task::perform(
-            async move { write_change(&path, &command, &defaults, &change) },
+        crate::offload::task(
+            move || write_change(&path, &command, &defaults, &change),
             Message::KeysSaved,
         )
     }

@@ -49,6 +49,10 @@ pub enum Mode {
     Goto(String),
     /// "Save as": the file name typed so far.
     SaveAs(String),
+    /// "Rename symbol": the new name typed so far (it starts as the old one).
+    Rename(String),
+    /// A question with a yes (Enter) or no (Esc) answer, shown in the status bar.
+    Confirm(String),
 }
 
 /// What the app must do after a key press (things the state cannot do itself).
@@ -67,6 +71,12 @@ pub enum Effect {
     Paste,
     GotoDefinition,
     Suggest,
+    /// Ask which call is being typed (signature help).
+    SignatureHelp,
+    /// Rename the symbol under the cursor to this name (typed in the prompt).
+    Rename(String),
+    /// The answer to a [`Mode::Confirm`] question.
+    Confirm(bool),
     /// Ask for what is known about the symbol under the cursor.
     Hover,
     QuickOpen,
@@ -79,6 +89,24 @@ pub struct CompletionItem {
     pub detail: String,
     /// What replaces the word before the cursor.
     pub insert: String,
+}
+
+/// What a language server said about the call being typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureHint {
+    pub label: String,
+    /// The parameter the cursor is on.
+    pub active: Option<String>,
+    pub doc: String,
+}
+
+/// What the editor wants asked of a language server after typing, without the user pressing a key for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Auto {
+    /// Suggestions for the word being typed (after a letter, `.` or `::`).
+    Complete,
+    /// The signature of the call being typed (after `(` or `,`).
+    Signature,
 }
 
 /// The suggestion list at the cursor.
@@ -154,6 +182,16 @@ pub struct EditorState {
     pub hover: Option<Vec<String>>,
     /// Suggestions being offered at the cursor.
     pub completion: Option<Completions>,
+    /// The call being typed, shown above the cursor until the call ends, the line changes or Esc.
+    pub signature: Option<SignatureHint>,
+    signature_line: usize,
+    /// What typing asked for, taken by the app with [`EditorState::take_auto`].
+    auto: Option<Auto>,
+    /// Counts every key and edit, so an answer for an older position is told from one for the present.
+    pub key_seq: u64,
+    /// `key_seq` at the latest `(` or `,` that asked for a signature. Typing on (the space after a comma) does not
+    /// make that request stale: the call is still the same, only a newer `(` or `,` replaces it.
+    pub signature_trigger: u64,
     /// Bumped on every change that needs a redraw.
     pub revision: u64,
 }
@@ -177,8 +215,48 @@ impl EditorState {
             diagnostics: Vec::new(),
             hover: None,
             completion: None,
+            signature: None,
+            signature_line: 0,
+            auto: None,
+            key_seq: 0,
+            signature_trigger: 0,
             revision: 0,
         }
+    }
+
+    /// What typing wants asked of the language server (once), and the key counter it was asked at.
+    pub fn take_auto(&mut self) -> Option<(Auto, u64)> {
+        let auto = self.auto.take()?;
+        if auto == Auto::Signature {
+            self.signature_trigger = self.key_seq;
+        }
+        Some((auto, self.key_seq))
+    }
+
+    /// Show the call being typed.
+    pub fn show_signature(&mut self, hint: SignatureHint) {
+        self.signature_line = self.buffer.line_col(self.buffer.cursor()).0;
+        self.signature = Some(hint);
+        self.touch();
+    }
+
+    /// Like [`EditorState::show_completions`], for suggestions nobody asked for: an empty answer says nothing.
+    pub fn show_completions_quiet(&mut self, items: Vec<CompletionItem>) {
+        let before = self.notice.clone();
+        self.show_completions(items);
+        if self.completion.is_none() {
+            self.notice = before;
+        }
+    }
+
+    /// Character range of the name under (or just before) the cursor.
+    fn name_bounds(&self) -> (usize, usize) {
+        let cur = self.buffer.cursor();
+        let start = self.word_start();
+        let (line, col) = self.buffer.line_col(cur);
+        let text = self.buffer.line(line);
+        let after = text.chars().skip(col).take_while(|c| is_word(*c)).count();
+        (start, cur + after)
     }
 
     /// Character index where the word that ends at the cursor starts.
@@ -343,7 +421,17 @@ impl EditorState {
             Mode::Edit => {
                 self.buffer.insert_str(text);
                 self.reveal();
+                self.key_seq = self.key_seq.wrapping_add(1);
+                self.after_typing(text);
             }
+            Mode::Rename(name) => {
+                name.extend(
+                    text.chars()
+                        .filter(|c| !c.is_control() && !c.is_whitespace()),
+                );
+                self.touch();
+            }
+            Mode::Confirm(_) => {}
             Mode::Find {
                 query,
                 replace,
@@ -365,6 +453,32 @@ impl EditorState {
                 name.extend(text.chars().filter(|c| !c.is_control()));
                 self.touch();
             }
+        }
+    }
+
+    /// Decide, after a typed character, whether the language server should be asked for something.
+    fn after_typing(&mut self, text: &str) {
+        let mut chars = text.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            return; // several characters at once (an input method, a paste): not "typing"
+        };
+        let cur = self.buffer.cursor();
+        let before = |n: usize| {
+            cur.checked_sub(n)
+                .filter(|i| *i < self.buffer.len_chars())
+                .map(|i| self.buffer.slice(i, i + 1))
+        };
+        match c {
+            ')' => {
+                if self.signature.take().is_some() {
+                    self.touch();
+                }
+            }
+            '(' | ',' => self.auto = Some(Auto::Signature),
+            '.' => self.auto = Some(Auto::Complete),
+            ':' if before(2).as_deref() == Some(":") => self.auto = Some(Auto::Complete),
+            c if is_word(c) && self.completion.is_none() => self.auto = Some(Auto::Complete),
+            _ => {}
         }
     }
 
@@ -548,10 +662,22 @@ impl EditorState {
 
     /// Handle one key press. `None` means "not mine": the app may use the key for its own shortcuts.
     pub fn key(&mut self, chord: &Chord, text: Option<&str>) -> Option<Effect> {
+        self.key_seq = self.key_seq.wrapping_add(1);
+        self.auto = None;
         if self.hover.take().is_some() {
             self.touch();
         }
         let plain = !chord.ctrl && !chord.alt && !chord.logo;
+        if self.signature.is_some()
+            && matches!(self.mode, Mode::Edit)
+            && plain
+            && chord.key == "escape"
+            && self.completion.is_none()
+        {
+            self.signature = None;
+            self.touch();
+            return Some(Effect::None);
+        }
         if self.completion.is_some() && matches!(self.mode, Mode::Edit) && !chord.shift {
             match chord.key.as_str() {
                 "up" if plain => {
@@ -579,6 +705,14 @@ impl EditorState {
         if had {
             self.refilter_completion();
         }
+        // The hint belongs to one line: leaving it ends the call being typed.
+        if self.signature.is_some()
+            && (!matches!(self.mode, Mode::Edit)
+                || self.buffer.line_col(self.buffer.cursor()).0 != self.signature_line)
+        {
+            self.signature = None;
+            self.touch();
+        }
         result
     }
 
@@ -588,6 +722,8 @@ impl EditorState {
             Mode::Find { .. } => Some(self.key_in_find(chord)),
             Mode::Goto(_) => Some(self.key_in_goto(chord)),
             Mode::SaveAs(_) => Some(self.key_in_save_as(chord)),
+            Mode::Rename(_) => Some(self.key_in_rename(chord)),
+            Mode::Confirm(_) => Some(self.key_in_confirm(chord)),
             Mode::Edit => None,
         };
         if let Some(handled) = prompt {
@@ -743,6 +879,17 @@ impl EditorState {
             "editor.goto_definition" => Effect::GotoDefinition,
             "editor.suggest" => Effect::Suggest,
             "editor.hover" => Effect::Hover,
+            "editor.signature_help" => Effect::SignatureHelp,
+            "editor.rename" => {
+                let (a, b) = self.name_bounds();
+                if a == b {
+                    self.notice = Some("put the cursor on a name to rename it".into());
+                } else {
+                    self.mode = Mode::Rename(self.buffer.slice(a, b));
+                }
+                self.touch();
+                Effect::None
+            }
             "editor.quick_open" => Effect::QuickOpen,
             _ => Effect::None,
         }
@@ -856,6 +1003,45 @@ impl EditorState {
         Some(Effect::None)
     }
 
+    fn key_in_rename(&mut self, chord: &Chord) -> Option<Effect> {
+        match chord.key.as_str() {
+            "escape" => self.mode = Mode::Edit,
+            "backspace" => {
+                if let Mode::Rename(n) = &mut self.mode {
+                    n.pop();
+                }
+            }
+            "enter" => {
+                let name = if let Mode::Rename(n) = &self.mode {
+                    n.clone()
+                } else {
+                    String::new()
+                };
+                self.mode = Mode::Edit;
+                self.touch();
+                return Some(if name.is_empty() {
+                    Effect::None
+                } else {
+                    Effect::Rename(name)
+                });
+            }
+            _ => return None,
+        }
+        self.touch();
+        Some(Effect::None)
+    }
+
+    fn key_in_confirm(&mut self, chord: &Chord) -> Option<Effect> {
+        let answer = match chord.key.as_str() {
+            "enter" => true,
+            "escape" => false,
+            _ => return Some(Effect::None),
+        };
+        self.mode = Mode::Edit;
+        self.touch();
+        Some(Effect::Confirm(answer))
+    }
+
     fn key_in_goto(&mut self, chord: &Chord) -> Option<Effect> {
         match chord.key.as_str() {
             "escape" => self.mode = Mode::Edit,
@@ -916,7 +1102,12 @@ mod tests {
 
     fn typed(s: &mut EditorState, text: &str) {
         for c in text.chars() {
-            s.key(&chord(&c.to_string()), Some(&c.to_string()));
+            let name = if c == ' ' {
+                "Space".to_owned()
+            } else {
+                c.to_string()
+            };
+            s.key(&chord(&name), Some(&c.to_string()));
         }
     }
 
@@ -1186,5 +1377,151 @@ mod tests {
         s.double_click(0, 2);
         assert_eq!(s.buffer.selected_text(), "line");
         assert_eq!(s.position_label(), "Ln 1, Col 5");
+    }
+
+    #[test]
+    fn typing_asks_for_suggestions_after_letters_dots_and_paths_only() {
+        let mut s = state("", "rs");
+        typed(&mut s, "v");
+        assert_eq!(s.take_auto().map(|a| a.0), Some(Auto::Complete));
+        assert_eq!(s.take_auto(), None, "asked once");
+        typed(&mut s, ".");
+        assert_eq!(s.take_auto().map(|a| a.0), Some(Auto::Complete));
+        typed(&mut s, " ");
+        assert_eq!(s.take_auto(), None, "a space asks nothing");
+        typed(&mut s, "a:");
+        assert_eq!(s.take_auto(), None, "one colon is not a path");
+        typed(&mut s, ":");
+        assert_eq!(s.take_auto().map(|a| a.0), Some(Auto::Complete));
+        typed(&mut s, "f(");
+        assert_eq!(s.take_auto().map(|a| a.0), Some(Auto::Signature));
+        typed(&mut s, "x,");
+        assert_eq!(s.take_auto().map(|a| a.0), Some(Auto::Signature));
+        // A paste, a key that is not typing, and several characters at once do not ask.
+        s.paste("abc");
+        assert_eq!(s.take_auto(), None);
+        s.type_text("ab");
+        assert_eq!(s.take_auto(), None);
+        typed(&mut s, "z");
+        press(&mut s, "Left");
+        assert_eq!(s.take_auto(), None, "moving cancels the request");
+    }
+
+    #[test]
+    fn a_list_already_open_filters_by_itself_instead_of_asking_again() {
+        let mut s = state("", "rs");
+        typed(&mut s, "v");
+        s.take_auto();
+        s.show_completions(vec![CompletionItem {
+            label: "value".into(),
+            detail: String::new(),
+            insert: "value".into(),
+        }]);
+        typed(&mut s, "a");
+        assert_eq!(s.take_auto(), None);
+        assert!(s.completion.is_some());
+    }
+
+    #[test]
+    fn the_key_counter_tells_an_old_answer_from_a_current_one() {
+        let mut s = state("", "rs");
+        typed(&mut s, "v");
+        let (_, seq) = s.take_auto().unwrap();
+        assert_eq!(s.key_seq, seq);
+        typed(&mut s, "e");
+        assert_ne!(s.key_seq, seq, "typing on makes the first request stale");
+    }
+
+    #[test]
+    fn quiet_completions_say_nothing_when_empty() {
+        let mut s = state("zzz", "rs");
+        s.goto(1, 4);
+        s.notice = Some("keep me".into());
+        s.show_completions_quiet(vec![CompletionItem {
+            label: "alpha".into(),
+            detail: String::new(),
+            insert: "alpha".into(),
+        }]);
+        assert!(s.completion.is_none());
+        assert_eq!(s.notice.as_deref(), Some("keep me"));
+        s.show_completions(Vec::new());
+        assert_eq!(s.notice.as_deref(), Some("no suggestions"));
+    }
+
+    #[test]
+    fn the_signature_hint_ends_with_the_call_the_line_or_escape() {
+        let hint = || SignatureHint {
+            label: "fn f(a: i32)".into(),
+            active: Some("a: i32".into()),
+            doc: String::new(),
+        };
+        let mut s = state("f(1,\nnext", "rs");
+        s.goto(1, 5);
+        s.show_signature(hint());
+        typed(&mut s, "2");
+        assert!(s.signature.is_some(), "typing inside the call keeps it");
+        typed(&mut s, ")");
+        assert!(s.signature.is_none(), "the closing bracket ends it");
+        s.show_signature(hint());
+        press(&mut s, "Escape");
+        assert!(s.signature.is_none());
+        s.show_signature(hint());
+        press(&mut s, "Down");
+        assert!(s.signature.is_none(), "another line ends it");
+    }
+
+    #[test]
+    fn f2_asks_for_a_new_name_starting_with_the_old_one() {
+        let mut s = state("let total = 1;\n", "rs");
+        s.goto(1, 7);
+        assert_eq!(press(&mut s, "F2"), Some(Effect::None));
+        assert_eq!(s.mode, Mode::Rename("total".into()));
+        typed(&mut s, "!x y");
+        assert_eq!(
+            s.mode,
+            Mode::Rename("total!xy".into()),
+            "no spaces in a name"
+        );
+        press(&mut s, "Backspace");
+        press(&mut s, "Backspace");
+        press(&mut s, "Backspace");
+        assert_eq!(press(&mut s, "Enter"), Some(Effect::Rename("total".into())));
+        assert_eq!(s.mode, Mode::Edit);
+        assert_eq!(
+            s.buffer.text(),
+            "let total = 1;\n",
+            "the text is not touched here"
+        );
+        // Escape cancels; no name under the cursor says so.
+        press(&mut s, "F2");
+        press(&mut s, "Escape");
+        assert_eq!(s.mode, Mode::Edit);
+        s.goto(1, 11);
+        press(&mut s, "F2");
+        assert_eq!(s.mode, Mode::Edit);
+        assert!(s.notice.as_deref().unwrap().contains("name"));
+    }
+
+    #[test]
+    fn a_question_takes_enter_or_escape_and_swallows_other_keys() {
+        let mut s = state("x", "rs");
+        s.mode = Mode::Confirm("sure?".into());
+        assert_eq!(press(&mut s, "a"), Some(Effect::None));
+        assert!(matches!(s.mode, Mode::Confirm(_)));
+        s.type_text("typed");
+        assert_eq!(s.buffer.text(), "x");
+        assert_eq!(press(&mut s, "Enter"), Some(Effect::Confirm(true)));
+        assert_eq!(s.mode, Mode::Edit);
+        s.mode = Mode::Confirm("sure?".into());
+        assert_eq!(press(&mut s, "Escape"), Some(Effect::Confirm(false)));
+    }
+
+    #[test]
+    fn signature_help_has_its_shortcut() {
+        let mut s = state("f(", "rs");
+        assert_eq!(
+            press(&mut s, "Ctrl+Shift+Space"),
+            Some(Effect::SignatureHelp)
+        );
     }
 }

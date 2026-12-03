@@ -15,6 +15,17 @@
       <sourceFolder url="file://$MODULE_DIR$/modules/editor-bridge/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/modules/explorer/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/modules/viewer/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/term/benches" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/ai-sessions/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/config-switcher/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/docker/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/editor/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/git/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/kubernetes/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/lsp/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/plugins/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/project-search/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/tui-store/src" isTestSource="false" />
       <excludeFolder url="file://$MODULE_DIR$/target" />
     </content>
     <orderEntry type="inheritedJdk" />

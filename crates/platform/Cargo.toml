@@ -6,13 +6,24 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
-[lints]
-workspace = true
+# Like the workspace, except that `unsafe` may be allowed on single functions here (CLAUDE.md: only `term` and
+# `platform`, each with a `// SAFETY:` comment).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
 
 [dependencies]
 sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
 thiserror = "2"
 notify = "8"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

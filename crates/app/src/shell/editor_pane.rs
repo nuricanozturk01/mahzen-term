@@ -134,8 +134,8 @@ impl Shell {
     pub(super) fn editor_tasks(&mut self) -> Task<Message> {
         let jobs = std::mem::take(&mut self.editor_queue);
         Task::batch(jobs.into_iter().map(|(key, path)| {
-            Task::perform(
-                async move {
+            crate::offload::task(
+                move || {
                     let r = Buffer::open(&path).map_err(|e| e.to_string());
                     Arc::new(Mutex::new(Some(r)))
                 },
@@ -193,7 +193,9 @@ impl Shell {
         let pane_key = self.focused_editor_key()?;
         let chord = commands::chord_from(key, modifiers)?;
         let effect = self.editors.get_mut(&pane_key)?.state.key(&chord, text)?;
-        Some(self.editor_effect(pane_key, effect))
+        let task = self.editor_effect(pane_key, effect);
+        // Typing may want suggestions or a signature once it pauses.
+        Some(Task::batch([task, self.lsp_auto_schedule(pane_key)]))
     }
 
     /// Carry out what the editor asked for.
@@ -242,6 +244,18 @@ impl Shell {
                 self.lsp_request(key, super::lsp::Ask::Hover);
                 Task::none()
             }
+            Effect::SignatureHelp => {
+                self.lsp_request(key, super::lsp::Ask::Signature);
+                Task::none()
+            }
+            Effect::Rename(name) => {
+                self.lsp_rename(key, &name);
+                Task::none()
+            }
+            Effect::Confirm(yes) => {
+                self.on_rename_confirm(key, yes);
+                Task::none()
+            }
         }
     }
 
@@ -259,8 +273,8 @@ impl Shell {
             Ok(job) => {
                 let path = job.path.clone();
                 p.state.notice = Some("saving\u{2026}".into());
-                Task::perform(
-                    async move { job.run().map_err(|e| e.to_string()) },
+                crate::offload::task(
+                    move || job.run().map_err(|e| e.to_string()),
                     move |r| Message::EditorSaved(key, path.clone(), r),
                 )
             }

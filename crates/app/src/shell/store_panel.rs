@@ -68,9 +68,10 @@ impl Shell {
         }
         self.store_loading = true;
         let dir = mahzenterm_platform::config_dir().map(|d| d.join("store"));
-        Task::perform(async move { build_store(dir) }, |s| {
-            Message::StoreLoaded(Arc::new(Mutex::new(Some(s))))
-        })
+        crate::offload::task(
+            move || build_store(dir),
+            |s| Message::StoreLoaded(Arc::new(Mutex::new(Some(s)))),
+        )
     }
 
     pub(super) fn on_store_loaded(&mut self, loaded: &Loaded) {

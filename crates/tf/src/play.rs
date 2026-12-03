@@ -169,12 +169,26 @@ pub fn parse_keys(bytes: &[u8]) -> Vec<Key> {
 }
 
 /// How the terminal is put in raw mode and back, through `stty` (the terminal keeps its own settings otherwise).
-struct RawMode {
+pub(crate) struct RawMode {
     saved: Option<String>,
 }
 
 impl RawMode {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
+        Self::enter_with(&[])
+    }
+
+    /// Whether the terminal can be put in raw mode (`stty` exists and answers).
+    pub(crate) fn available() -> bool {
+        Command::new("stty")
+            .arg("-g")
+            .stdin(Stdio::inherit())
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    /// Raw mode plus `extra` stty settings (`web` also wants Ctrl+Q, Ctrl+C and the rest as plain keys).
+    pub(crate) fn enter_with(extra: &[&str]) -> Self {
         let saved = Command::new("stty")
             .arg("-g")
             .stdin(Stdio::inherit())
@@ -185,6 +199,7 @@ impl RawMode {
         if saved.is_some() {
             let _ = Command::new("stty")
                 .args(["-icanon", "-echo", "min", "1"])
+                .args(extra)
                 .stdin(Stdio::inherit())
                 .status();
         }

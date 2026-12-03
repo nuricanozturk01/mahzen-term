@@ -107,6 +107,13 @@ pub enum ViewAction {
         row: u16,
     },
     Release,
+    /// The program on the screen asked for mouse reports: this is the pointer event to send it (Shift held keeps
+    /// the terminal's own selection and scrolling).
+    Mouse {
+        kind: mahzenterm_term::MouseKind,
+        col: u16,
+        row: u16,
+    },
     /// Ctrl/Cmd+click on a link: the target to open.
     OpenLink(String),
     /// Ctrl/Cmd+click on plain text that is not a URL: the word under the pointer (maybe a `file:line`).
@@ -123,6 +130,8 @@ pub struct Interaction {
     dragging: bool,
     /// Ctrl (Cmd on macOS) is held: links are live.
     command: bool,
+    /// Shift is held: the terminal keeps the mouse even when a program asked for it.
+    shift: bool,
     /// Link under the pointer while `command` is held.
     hover: Option<LinkSpan>,
     last_click: Option<(std::time::Instant, u16, u16, u8)>,
@@ -328,6 +337,7 @@ impl<Message> canvas::Program<Message> for TerminalView<'_, Message> {
     ) -> Option<canvas::Action<Message>> {
         if let iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(m)) = event {
             state.command = m.command();
+            state.shift = m.shift();
             return self.refresh_hover(state, bounds, cursor);
         }
         let iced::Event::Mouse(ev) = event else {
@@ -335,6 +345,60 @@ impl<Message> canvas::Program<Message> for TerminalView<'_, Message> {
         };
         let publish =
             |a: ViewAction| Some(canvas::Action::publish((self.on_action)(a)).and_capture());
+        // A program that asked for the mouse gets it (unless Shift is held, the usual way to select anyway).
+        if self.snapshot.mouse != mahzenterm_term::MouseLevel::Off && !state.shift {
+            use mahzenterm_term::MouseKind;
+            let report = |kind| {
+                let (col, row) = self.cell_at(bounds, cursor)?;
+                publish(ViewAction::Mouse { kind, col, row })
+            };
+            match ev {
+                mouse::Event::WheelScrolled { delta } if cursor.is_over(bounds) => {
+                    let y = match *delta {
+                        mouse::ScrollDelta::Lines { y, .. }
+                        | mouse::ScrollDelta::Pixels { y, .. } => y,
+                    };
+                    if y == 0.0 {
+                        return None;
+                    }
+                    return report(if y > 0.0 {
+                        MouseKind::WheelUp
+                    } else {
+                        MouseKind::WheelDown
+                    });
+                }
+                mouse::Event::ButtonPressed(mouse::Button::Left) if cursor.is_over(bounds) => {
+                    state.dragging = true;
+                    return report(MouseKind::Press);
+                }
+                mouse::Event::ButtonPressed(mouse::Button::Right) if cursor.is_over(bounds) => {
+                    return report(MouseKind::PressRight);
+                }
+                mouse::Event::ButtonReleased(mouse::Button::Right) => {
+                    return report(MouseKind::ReleaseRight);
+                }
+                mouse::Event::ButtonPressed(mouse::Button::Middle) if cursor.is_over(bounds) => {
+                    return report(MouseKind::PressMiddle);
+                }
+                mouse::Event::ButtonReleased(mouse::Button::Middle) => {
+                    return report(MouseKind::ReleaseMiddle);
+                }
+                mouse::Event::CursorMoved { .. } if state.dragging => {
+                    return report(MouseKind::Drag);
+                }
+                mouse::Event::CursorMoved { .. }
+                    if self.snapshot.mouse == mahzenterm_term::MouseLevel::Motion
+                        && cursor.is_over(bounds) =>
+                {
+                    return report(MouseKind::Move);
+                }
+                mouse::Event::ButtonReleased(mouse::Button::Left) if state.dragging => {
+                    state.dragging = false;
+                    return report(MouseKind::Release);
+                }
+                _ => {}
+            }
+        }
         match ev {
             mouse::Event::WheelScrolled { delta } if cursor.is_over(bounds) => {
                 let lines = match *delta {
@@ -643,6 +707,7 @@ mod tests {
             display_offset: 0,
             links: Vec::new(),
             images: Vec::new(),
+            mouse: Default::default(),
         }
     }
 

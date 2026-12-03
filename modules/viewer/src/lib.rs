@@ -11,6 +11,8 @@ mod csv;
 pub mod docs;
 pub mod ebook;
 pub mod hexview;
+#[cfg(test)]
+mod hostile;
 pub mod lint;
 pub mod logview;
 mod markdown;
