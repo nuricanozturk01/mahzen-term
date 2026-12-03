@@ -71,12 +71,8 @@ impl Shell {
         let Some(index) = self.workspaces.index_of(ws_id) else {
             return false;
         };
-        if index != self.workspaces.current()
-            && self.workspaces.switch(&mut self.window, index).is_err()
-        {
-            return false;
-        }
-        true
+        index == self.workspaces.current()
+            || self.workspaces.switch(&mut self.window, index).is_ok()
     }
 
     /// A window gained the keyboard focus: later workspace commands act for it.

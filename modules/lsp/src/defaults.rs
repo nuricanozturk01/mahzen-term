@@ -55,6 +55,75 @@ pub const KNOWN: &[&str] = &[
     "clojure",
 ];
 
+/// Whether a Java project under `root` uses Lombok: a build file (`pom.xml`, `build.gradle`, `build.gradle.kts`) in the
+/// folder or one or two levels below it mentions it. Reads at most 256 KiB per file.
+pub fn project_uses_lombok(root: &Path) -> bool {
+    fn mentions(file: &Path) -> bool {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        std::fs::File::open(file)
+            .and_then(|f| f.take(256 * 1024).read_to_end(&mut buf))
+            .is_ok()
+            && String::from_utf8_lossy(&buf)
+                .to_lowercase()
+                .contains("lombok")
+    }
+    fn walk(dir: &Path, depth: usize) -> bool {
+        for name in ["pom.xml", "build.gradle", "build.gradle.kts"] {
+            if mentions(&dir.join(name)) {
+                return true;
+            }
+        }
+        if depth == 0 {
+            return false;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        rd.filter_map(Result::ok)
+            .filter(|e| e.path().is_dir())
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                !n.starts_with('.')
+                    && !matches!(n.as_str(), "node_modules" | "target" | "build" | "src")
+            })
+            .take(40)
+            .any(|e| walk(&e.path(), depth - 1))
+    }
+    walk(root, 2)
+}
+
+/// The newest Lombok jar that Maven or Gradle already downloaded under `home` (`~/.m2`, `~/.gradle`).
+pub fn find_lombok_jar(home: &Path) -> Option<std::path::PathBuf> {
+    fn version_key(v: &str) -> Vec<u64> {
+        v.split(|c: char| !c.is_ascii_digit())
+            .filter_map(|p| p.parse().ok())
+            .collect()
+    }
+    let mut best: Option<(Vec<u64>, std::path::PathBuf)> = None;
+    let mut consider = |version: &str, jar: std::path::PathBuf| {
+        let key = version_key(version);
+        if jar.is_file() && best.as_ref().is_none_or(|(k, _)| key > *k) {
+            best = Some((key, jar));
+        }
+    };
+    // Maven: ~/.m2/repository/org/projectlombok/lombok/<version>/lombok-<version>.jar
+    let maven = home.join(".m2/repository/org/projectlombok/lombok");
+    for e in std::fs::read_dir(maven).into_iter().flatten().flatten() {
+        let v = e.file_name().to_string_lossy().into_owned();
+        consider(&v, e.path().join(format!("lombok-{v}.jar")));
+    }
+    // Gradle: ~/.gradle/caches/modules-2/files-2.1/org.projectlombok/lombok/<version>/<hash>/lombok-<version>.jar
+    let gradle = home.join(".gradle/caches/modules-2/files-2.1/org.projectlombok/lombok");
+    for v in std::fs::read_dir(gradle).into_iter().flatten().flatten() {
+        let version = v.file_name().to_string_lossy().into_owned();
+        for h in std::fs::read_dir(v.path()).into_iter().flatten().flatten() {
+            consider(&version, h.path().join(format!("lombok-{version}.jar")));
+        }
+    }
+    best.map(|(_, jar)| jar)
+}
+
 /// The server of a language pack (`<config>/languages/*.toml`), built once per language: the lists are leaked,
 /// so asking again must not allocate again.
 fn pack_known(lang: &str) -> Option<Known> {
@@ -315,6 +384,40 @@ pub fn language_id(lang: &str, path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lombok_is_found_in_the_build_file_and_the_newest_downloaded_jar_is_chosen() {
+        let d = std::env::temp_dir().join(format!("mz-lombok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        // A project whose backend (one level down) uses Lombok; the root build file does not mention it.
+        std::fs::create_dir_all(d.join("proj/backend")).unwrap();
+        std::fs::write(d.join("proj/pom.xml"), "<project/>").unwrap();
+        assert!(!project_uses_lombok(&d.join("proj")));
+        std::fs::write(
+            d.join("proj/backend/pom.xml"),
+            "<dependency><artifactId>lombok</artifactId></dependency>",
+        )
+        .unwrap();
+        assert!(project_uses_lombok(&d.join("proj")));
+        std::fs::create_dir_all(d.join("proj/node_modules/x")).unwrap();
+        assert!(!project_uses_lombok(&d.join("nothing-here")));
+        // Jars: 1.18.9 and 1.18.30 in Maven's folder, 1.18.4 in Gradle's: the highest version wins ("9" < "30").
+        for (v, sub) in [("1.18.9", ""), ("1.18.30", ""), ("1.18.4", "h")] {
+            let dir = if sub.is_empty() {
+                d.join(format!("home/.m2/repository/org/projectlombok/lombok/{v}"))
+            } else {
+                d.join(format!(
+                    "home/.gradle/caches/modules-2/files-2.1/org.projectlombok/lombok/{v}/{sub}"
+                ))
+            };
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("lombok-{v}.jar")), "").unwrap();
+        }
+        let jar = find_lombok_jar(&d.join("home")).unwrap();
+        assert!(jar.ends_with("lombok-1.18.30.jar"), "{}", jar.display());
+        assert_eq!(find_lombok_jar(&d.join("empty-home")), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn the_list_of_known_languages_matches_the_table() {
         for l in KNOWN {

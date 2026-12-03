@@ -269,7 +269,12 @@ GIT_AUTHOR_EMAIL = "me@corp.example"
         assert_eq!((p.id.as_str(), p.name.as_str()), ("work", "Work"));
         assert_eq!(p.theme.as_deref(), Some("nord"));
         let env = p.env_for_spawn(Some(Path::new("/home/me")));
-        assert!(env.contains(&("KUBECONFIG".into(), "/home/me/.kube/work".into())));
+        // The expansion joins with the platform's separator: `/home/me\.kube\work` is not wrong on Windows.
+        let expected = Path::new("/home/me")
+            .join(".kube/work")
+            .display()
+            .to_string();
+        assert!(env.contains(&("KUBECONFIG".into(), expected)));
         assert!(env.contains(&("AWS_PROFILE".into(), "work".into())));
         let none = p.env_for_spawn(None);
         assert!(

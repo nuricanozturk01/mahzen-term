@@ -141,6 +141,25 @@ impl Shell {
             };
             let cache = mahzenterm_platform::cache_dir().unwrap_or_else(std::env::temp_dir);
             let mut server = server.expanded(&root, &cache);
+            // Lombok writes getters and constructors at compile time: without its agent the Java server does not
+            // know them and reports a wall of false errors. Use the jar the build tool already downloaded.
+            if lang == "java" && lsp::defaults::project_uses_lombok(&root) {
+                match mahzenterm_platform::home_dir()
+                    .as_deref()
+                    .and_then(lsp::defaults::find_lombok_jar)
+                {
+                    Some(jar) => server
+                        .args
+                        .push(format!("--jvm-arg=-javaagent:{}", jar.display())),
+                    None => {
+                        if let Some(p) = self.editors.get_mut(&key) {
+                            p.state.notice = Some(
+                                "this project uses Lombok but no lombok jar was found in ~/.m2 or ~/.gradle: build the project once (mvn compile / gradle build), then Language Servers: Restart".into(),
+                            );
+                        }
+                    }
+                }
+            }
             // A server installed through MahzenTerm is not on the user's PATH: start it by its full path.
             if let Some(full) = lsp::defaults::on_path(&server.command, path_var.as_deref()) {
                 server.command = full.to_string_lossy().into_owned();

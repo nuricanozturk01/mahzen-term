@@ -511,7 +511,8 @@ mod tests {
         assert!(read(Path::new("/definitely/not/here"))
             .unwrap_err()
             .contains("/definitely/not/here"));
-        assert!(read(Path::new("/tmp"))
+        // A folder that exists on every system (`/tmp` does not exist on Windows).
+        assert!(read(&std::env::temp_dir())
             .unwrap_err()
             .contains("is a directory"));
     }

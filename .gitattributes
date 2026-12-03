@@ -1,0 +1,7 @@
+# Checked out with LF everywhere (Windows included): tests compare text, snapshots and embedded files byte for byte.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.icns binary
+*.rgba binary
+*.jar binary

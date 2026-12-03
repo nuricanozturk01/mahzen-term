@@ -238,8 +238,8 @@ impl<M> canvas::Program<M> for Canvas<'_, M> {
 
 impl<M> Canvas<'_, M> {
     /// The suggestion list or the hover text, in a box next to the cursor (below it, or above near the bottom).
-    fn paint_popups(&self, frame: &mut Frame, size: Size, gutter: f32, cw: f32, ch: f32) {
-        let (st, t, m) = (&self.pane.state, self.t, self.m);
+    fn popup_layout(&self, size: Size, gutter: f32, cw: f32, ch: f32) -> Option<PopupBox> {
+        let st = &self.pane.state;
         // The signature hint sits above the cursor line, so it never covers the suggestions below it.
         let mut above = false;
         let rows: Vec<(String, bool)> = if let Some(c) = &st.completion {
@@ -280,15 +280,15 @@ impl<M> Canvas<'_, M> {
             above = true;
             v
         } else {
-            return;
+            return None;
         };
         if rows.is_empty() {
-            return;
+            return None;
         }
         let buf = &st.buffer;
         let (line, col) = buf.line_col(buf.cursor());
         if line < st.scroll || line >= st.scroll + st.rows.max(1) {
-            return;
+            return None;
         }
         let text_line = buf.line(line);
         let (x0, y0) = (
@@ -308,6 +308,15 @@ impl<M> Canvas<'_, M> {
             y0 + ch
         } else {
             (y0 - h).max(0.0)
+        };
+        Some(PopupBox { rows, x, y, w, h })
+    }
+
+    /// The suggestion list or the hover text, in a box next to the cursor (below it, or above near the bottom).
+    fn paint_popups(&self, frame: &mut Frame, size: Size, gutter: f32, cw: f32, ch: f32) {
+        let (st, t, m) = (&self.pane.state, self.t, self.m);
+        let Some(PopupBox { rows, x, y, w, h }) = self.popup_layout(size, gutter, cw, ch) else {
+            return;
         };
         frame.fill_rectangle(Point::new(x, y), Size::new(w, h), t.surface);
         frame.stroke(
@@ -371,6 +380,11 @@ impl<M> Canvas<'_, M> {
         };
         let sels: Vec<(usize, usize)> = buf.selections().iter().map(|s| s.range()).collect();
         let bracket_pair = st.bracket_pair();
+        // The box of a suggestion list, hover or signature. Code text is not drawn under it: some renderers draw all
+        // text of a canvas above every fill, which would show the code through the box.
+        let hole = self
+            .popup_layout(size, gutter, cw, ch)
+            .map(|b| (b.x, b.y, b.w, b.h));
         for r in 0..rows {
             let line = st.scroll + r;
             if line >= buf.line_count() {
@@ -462,29 +476,40 @@ impl<M> Canvas<'_, M> {
                     .collect(),
                 None => syntax::highlight_line(st.lang, &expanded, &mut in_block),
             };
+            // Columns of this line that the popup box covers, if it reaches this row.
+            let covered = hole.and_then(|(hx, hy, hw, hh)| {
+                (y + ch > hy && y < hy + hh).then(|| {
+                    let c0 = ((hx - gutter) / cw).floor().max(0.0) as usize;
+                    let c1 = ((hx + hw - gutter) / cw).ceil().max(0.0) as usize;
+                    (c0, c1)
+                })
+            });
             for (tok, piece) in pieces {
+                let width = piece.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>();
                 if piece.trim().is_empty() {
-                    col += piece.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>();
+                    col += width;
                     continue;
                 }
-                frame.fill_text(Text {
-                    content: piece.clone(),
-                    position: Point::new(gutter + col as f32 * cw, y),
-                    color: token_color(tok, t),
-                    size: Pixels(m.glyph_size()),
-                    line_height: iced::widget::text::LineHeight::Absolute(Pixels(ch)),
-                    font: Font {
-                        style: if tok == Token::Comment {
-                            font::Style::Italic
-                        } else {
-                            font::Style::Normal
+                for (at, part) in cut_columns(col, &piece, covered) {
+                    frame.fill_text(Text {
+                        content: part,
+                        position: Point::new(gutter + at as f32 * cw, y),
+                        color: token_color(tok, t),
+                        size: Pixels(m.glyph_size()),
+                        line_height: iced::widget::text::LineHeight::Absolute(Pixels(ch)),
+                        font: Font {
+                            style: if tok == Token::Comment {
+                                font::Style::Italic
+                            } else {
+                                font::Style::Normal
+                            },
+                            ..fonts::MONO
                         },
-                        ..fonts::MONO
-                    },
-                    align_y: alignment::Vertical::Top,
-                    ..Text::default()
-                });
-                col += piece.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>();
+                        align_y: alignment::Vertical::Top,
+                        ..Text::default()
+                    });
+                }
+                col += width;
             }
             // Diagnostics: a wavy-looking underline in the severity colour.
             for d in st.diagnostics.iter().filter(|d| d.line == line) {
@@ -553,6 +578,43 @@ impl<M> Canvas<'_, M> {
             );
         }
     }
+}
+
+/// Where a popup box goes and what it shows: the rows (text, selected) and its rectangle.
+struct PopupBox {
+    rows: Vec<(String, bool)>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// The parts of `piece` (which starts at column `col`) that lie outside the columns `hole` (start, end), each with
+/// its starting column. Without a hole the piece comes back whole.
+fn cut_columns(col: usize, piece: &str, hole: Option<(usize, usize)>) -> Vec<(usize, String)> {
+    let Some((h0, h1)) = hole else {
+        return vec![(col, piece.to_owned())];
+    };
+    let mut out = Vec::new();
+    let (mut cur, mut cur_col, mut c) = (String::new(), col, col);
+    for ch in piece.chars() {
+        let w = ch.width().unwrap_or(0);
+        if c < h1 && c + w > h0 {
+            if !cur.is_empty() {
+                out.push((cur_col, std::mem::take(&mut cur)));
+            }
+        } else {
+            if cur.is_empty() {
+                cur_col = c;
+            }
+            cur.push(ch);
+        }
+        c += w;
+    }
+    if !cur.is_empty() {
+        out.push((cur_col, cur));
+    }
+    out
 }
 
 /// Rows of a popup list and columns of its text.
@@ -720,6 +782,33 @@ pub fn view<'a, M: Clone + 'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn text_under_a_popup_is_cut_out_and_the_rest_keeps_its_columns() {
+        assert_eq!(
+            cut_columns(2, "abcdef", None),
+            vec![(2, "abcdef".to_owned())]
+        );
+        // Columns 4..6 are covered: "cd" (columns 4 and 5) disappears.
+        assert_eq!(
+            cut_columns(2, "abcdef", Some((4, 6))),
+            vec![(2, "ab".to_owned()), (6, "ef".to_owned())]
+        );
+        assert!(
+            cut_columns(2, "abcdef", Some((0, 20))).is_empty(),
+            "all covered"
+        );
+        assert_eq!(
+            cut_columns(2, "ab", Some((10, 12))),
+            vec![(2, "ab".to_owned())],
+            "box elsewhere"
+        );
+        // A wide character that touches the box is dropped whole.
+        assert_eq!(
+            cut_columns(0, "a\u{4e2d}b", Some((2, 3))),
+            vec![(0, "a".to_owned()), (3, "b".to_owned())]
+        );
+    }
+
     use super::*;
 
     #[test]
