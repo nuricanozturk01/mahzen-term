@@ -38,7 +38,6 @@ impl Shell {
         self.problem = None;
         self.state_dirty = true;
         self.sync();
-        self.invalidate_active();
     }
 
     /// Back to no project (the explorer keeps showing where it was).
@@ -92,7 +91,6 @@ impl Shell {
                     args: Vec::new(),
                 });
                 self.sync();
-                self.invalidate_active();
             }
             if only_default {
                 self.close_tab(old);
@@ -104,23 +102,6 @@ impl Shell {
         } else {
             self.problem = Some(format!("{} does not exist", arg.display()));
         }
-    }
-
-    /// At start: reopen the project that was open when the app closed (if the folder is still there).
-    pub(super) fn restore_project(&mut self) {
-        if self.project.is_some() {
-            return;
-        }
-        let Some(dir) = self
-            .state
-            .project
-            .clone()
-            .map(PathBuf::from)
-            .filter(|d| d.is_dir())
-        else {
-            return;
-        };
-        self.project = Some(Project::at(&dir));
     }
 
     /// The project name for the window title.
@@ -214,19 +195,6 @@ mod tests {
         let e = tempfile::tempdir().unwrap();
         s.open_from_argument(e.path());
         assert_eq!(s.window.tabs.len(), 2);
-    }
-
-    #[test]
-    fn the_last_project_comes_back_at_start() {
-        let d = tempfile::tempdir().unwrap();
-        let mut s = super::super::tests::shell();
-        s.state.project = Some(d.path().to_string_lossy().into_owned());
-        s.restore_project();
-        assert_eq!(s.project.as_ref().unwrap().root, d.path());
-        let mut t = super::super::tests::shell();
-        t.state.project = Some("/gone/forever".into());
-        t.restore_project();
-        assert!(t.project.is_none());
     }
 
     #[test]

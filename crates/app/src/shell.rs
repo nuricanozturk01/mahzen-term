@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use iced::futures::channel::mpsc;
 use iced::futures::{Stream, StreamExt};
-use iced::widget::canvas::Cache;
 use iced::widget::text::Wrapping;
 use iced::widget::{button, center, column, container, mouse_area, pin, row, stack, text, Space};
 use iced::{
@@ -24,7 +23,7 @@ use mahzenterm_core::workspace::{
 };
 use mahzenterm_platform::Stats;
 use mahzenterm_term::{Palette as TermPalette, Session, Size as TermSize, Snapshot, SpawnOptions};
-use mahzenterm_ui_kit::{Metrics, TerminalView, Theme, Themes, Tokens, ViewAction};
+use mahzenterm_ui_kit::{GridCache, Metrics, TerminalView, Theme, Themes, Tokens, ViewAction};
 
 use crate::chrome;
 use crate::commands::{self, id};
@@ -140,7 +139,7 @@ enum Term {
 /// Runtime state of one pane: its session and render cache.
 struct PaneRuntime {
     term: Term,
-    cache: Cache,
+    cache: GridCache,
     grid: (u16, u16),
     /// Title set by the program (OSC 0/2); empty when it never set one.
     title: String,
@@ -235,7 +234,7 @@ impl PaneRuntime {
         };
         Self {
             term,
-            cache: Cache::new(),
+            cache: GridCache::new(),
             grid,
             title: String::new(),
             cwd_label: None,
@@ -270,7 +269,6 @@ impl PaneRuntime {
             session.resize(term_size(grid, metrics));
             **snapshot = session.snapshot();
         }
-        self.cache.clear();
     }
 
     fn refresh(&mut self) {
@@ -294,7 +292,6 @@ impl PaneRuntime {
                 self.cwd_dirty = false;
             }
         }
-        self.cache.clear();
     }
 
     /// Re-read the shell's working directory from the OS.
@@ -307,7 +304,6 @@ impl PaneRuntime {
                 .and_then(mahzenterm_platform::process_cwd)
                 .map(|p| short_path(&p, mahzenterm_platform::home_dir().as_deref()));
         }
-        self.cache.clear();
     }
 
     fn session(&self) -> Option<&Session> {
@@ -631,15 +627,13 @@ impl Default for Startup {
 const MIN_FONT: f32 = 6.0;
 const MAX_FONT: f32 = 72.0;
 
-/// Drop saved working directories that no longer exist, so a restored pane never fails to start.
+/// The layout comes back, the old directories do not: every restored pane starts where the app was started.
 fn sanitize_window(window: &mut Window) {
     for tab in &mut window.tabs {
         for pid in tab.pane_ids() {
             if let Some(pane) = tab.pane_mut(pid) {
                 if let PaneKind::Terminal { cwd, shell, args } = &mut pane.kind {
-                    if cwd.as_deref().is_some_and(|d| !d.is_dir()) {
-                        *cwd = None;
-                    }
+                    *cwd = None;
                     // A one-shot program pane (file preview) is not brought back as it was.
                     if !args.is_empty() {
                         args.clear();
@@ -795,9 +789,8 @@ impl Shell {
     /// Application entry: the shell plus the task that maximizes the window when configured.
     pub fn boot() -> (Self, Task<Message>) {
         let mut shell = Self::new();
-        // The project of the last session comes back; a folder or file on the command line (`mahzenterm .`,
-        // `mahzenterm src/main.rs`) wins over it.
-        shell.restore_project();
+        // A folder or file on the command line (`mahzenterm .`, `mahzenterm src/main.rs`) is opened; the project of
+        // the last session is not (it stays in the recent list).
         if let Some(arg) = std::env::args_os()
             .skip(1)
             .find(|a| !a.to_string_lossy().starts_with('-'))
@@ -1253,15 +1246,6 @@ impl Shell {
         self.sync_workspace_windows();
     }
 
-    fn invalidate_active(&mut self) {
-        let tab_id = self.window.active;
-        for ((t, _), rt) in &mut self.runtimes {
-            if *t == tab_id {
-                rt.cache.clear();
-            }
-        }
-    }
-
     fn flag(&self, name: &str) -> bool {
         let tab = self.window.active_tab();
         match name {
@@ -1293,7 +1277,6 @@ impl Shell {
             tab.focus = key.1;
             self.state_dirty = true;
             self.profile_check = true;
-            self.invalidate_active();
         }
     }
 
@@ -1314,7 +1297,6 @@ impl Shell {
         }
         self.state_dirty = true;
         self.sync();
-        self.invalidate_active();
         if self.explorer_return.remove(&key) && self.explorer.is_some() {
             self.explorer_focus = true;
         }
@@ -1340,45 +1322,13 @@ impl Shell {
         iced::exit()
     }
 
-    /// Queue the current state for writing (off the UI thread). Pane directories are read fresh from the OS.
+    /// Queue the current state for writing (off the UI thread).
     fn persist(&mut self) {
         let Some(writer) = &self.writer else {
             return;
         };
-        let mut window = self.window.clone();
-        for tab in &mut window.tabs {
-            for pid in tab.pane_ids() {
-                let cwd = self
-                    .runtimes
-                    .get(&(tab.id, pid))
-                    .and_then(PaneRuntime::session)
-                    .and_then(Session::pid)
-                    .and_then(mahzenterm_platform::process_cwd);
-                if let (Some(cwd), Some(pane)) = (cwd, tab.pane_mut(pid)) {
-                    if let PaneKind::Terminal { cwd: slot, .. } = &mut pane.kind {
-                        *slot = Some(cwd);
-                    }
-                }
-            }
-        }
-        let mut workspaces = self.workspaces.clone();
-        for w in workspaces.parked_windows_mut() {
-            for tab in &mut w.tabs {
-                for pid in tab.pane_ids() {
-                    let cwd = self
-                        .runtimes
-                        .get(&(tab.id, pid))
-                        .and_then(PaneRuntime::session)
-                        .and_then(Session::pid)
-                        .and_then(mahzenterm_platform::process_cwd);
-                    if let (Some(cwd), Some(pane)) = (cwd, tab.pane_mut(pid)) {
-                        if let PaneKind::Terminal { cwd: slot, .. } = &mut pane.kind {
-                            *slot = Some(cwd);
-                        }
-                    }
-                }
-            }
-        }
+        let window = self.window.clone();
+        let workspaces = self.workspaces.clone();
         let snapshot = State {
             version: state::VERSION,
             workspaces: (workspaces.len() > 1).then_some(workspaces),
@@ -1450,7 +1400,6 @@ impl Shell {
         self.metrics = Metrics::for_font_size(size);
         for rt in self.runtimes.values_mut() {
             rt.grid = (0, 0); // force a resize with the new cell size, also for background tabs on activation
-            rt.cache.clear();
         }
         self.sync();
         self.state_dirty = true;
@@ -1591,7 +1540,6 @@ impl Shell {
         });
         if sized {
             self.sync();
-            self.invalidate_active();
         }
         if (config.terminal.font_size - self.config_font).abs() > f32::EPSILON {
             self.config_font = config.terminal.font_size;
@@ -1617,7 +1565,6 @@ impl Shell {
         }
         if self.window.close_tab(id).is_ok() {
             self.sync();
-            self.invalidate_active();
             let mut back = false;
             for k in &keys {
                 back |= self.explorer_remove_return(k);
@@ -1639,7 +1586,6 @@ impl Shell {
         let target = tab.focus;
         if tab.split(target, axis, kind).is_ok() {
             self.sync();
-            self.invalidate_active();
         }
     }
 
@@ -1658,7 +1604,6 @@ impl Shell {
         }
         self.state_dirty = true;
         self.sync();
-        self.invalidate_active();
     }
 
     /// Focus the pane `step` places from the current one, wrapping around.
@@ -1675,7 +1620,6 @@ impl Shell {
     fn focus_dir(&mut self, dir: Direction) {
         if self.window.active_tab_mut().focus_dir(dir).is_some() {
             self.sync();
-            self.invalidate_active();
         }
     }
 
@@ -1813,7 +1757,6 @@ impl Shell {
                 self.window
                     .cycle(if command == id::TAB_NEXT { 1 } else { -1 });
                 self.sync();
-                self.invalidate_active();
             }
             id::PANE_SPLIT_RIGHT => {
                 if !self.split_from_explorer(Axis::Horizontal) {
@@ -1832,7 +1775,6 @@ impl Shell {
                 let target = tab.zoomed.unwrap_or(tab.focus);
                 let _ = tab.toggle_zoom(target);
                 self.sync();
-                self.invalidate_active();
             }
             id::PANE_NEXT => self.focus_step(1),
             id::PANE_PREV => self.focus_step(-1),
@@ -1852,7 +1794,6 @@ impl Shell {
                     let _ = tab.swap(tab.focus, next);
                 }
                 self.sync();
-                self.invalidate_active();
             }
             id::EDIT_COPY => {
                 return self
@@ -1876,7 +1817,6 @@ impl Shell {
                         let tid = tab.id;
                         let _ = self.window.activate(tid);
                         self.sync();
-                        self.invalidate_active();
                     }
                 } else if let Some(task) = self.run_workspace_command(other) {
                     return task;
@@ -2114,7 +2054,6 @@ impl Shell {
                     let before = rt.cwd_label.clone();
                     rt.refresh();
                     if rt.cwd_label != before {
-                        self.state_dirty = true; // a pane changed directory: remember it for restore
                         self.profile_check = true; // and a project may want its own profile
                     }
                     if let Some(text) = rt.session().and_then(Session::take_clipboard_request) {
@@ -2204,7 +2143,6 @@ impl Shell {
                 if self.window.activate(tab).is_ok() {
                     self.state_dirty = true;
                     self.sync();
-                    self.invalidate_active();
                 }
             }
             Message::CloseTab(tab) => self.close_tab(tab),
@@ -2268,7 +2206,6 @@ impl Shell {
                     self.state_dirty = true;
                     if self.bars.fit_terminal {
                         self.sync();
-                        self.invalidate_active();
                     }
                     return Task::none();
                 }
@@ -4528,7 +4465,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn sanitize_drops_only_missing_directories() {
+    fn sanitize_drops_directories_but_keeps_a_chosen_shell() {
         let mut w = Window::new();
         let id0 = w.active_tab().focus;
         w.active_tab_mut()
@@ -4557,7 +4494,7 @@ pub(super) mod tests {
         assert!(matches!(
             &tab.pane(ids[1]).unwrap().kind,
             PaneKind::Terminal {
-                cwd: Some(_),
+                cwd: None,
                 shell: Some(_),
                 ..
             }

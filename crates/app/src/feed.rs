@@ -26,6 +26,9 @@ const CLOCK_TICK: Duration = Duration::from_secs(10);
 const CLOCK_TICK_SECONDS: Duration = Duration::from_secs(1);
 const STATS_TICK: Duration = Duration::from_secs(2);
 const COMMAND_TICK: Duration = Duration::from_secs(5);
+/// Columns per second and visible columns of scrolling text that sets neither.
+pub const DEFAULT_MARQUEE_SPEED: f32 = 8.0;
+pub const DEFAULT_MARQUEE_COLS: u16 = 24;
 const MAX_LINE: usize = 400;
 
 /// Something the UI should react to.
@@ -82,6 +85,19 @@ fn secs(def: &WidgetDef, default: Duration) -> Duration {
         .map_or(default, |s| Duration::from_secs_f32(s.max(1.0)))
 }
 
+/// How often scrolling text moves by one column; `None` when it never moves (no speed, or fixed text that fits).
+fn marquee_step(def: &WidgetDef) -> Option<Duration> {
+    let speed = def.speed.unwrap_or(DEFAULT_MARQUEE_SPEED);
+    let cols = usize::from(def.width.unwrap_or(DEFAULT_MARQUEE_COLS));
+    let fits = def.kind == WidgetKind::Text
+        && def
+            .text
+            .as_deref()
+            .is_some_and(|t| t.chars().count() <= cols);
+    (speed > 0.0 && !fits)
+        .then(|| Duration::from_secs_f32((1.0 / speed).clamp(0.0, 10.0)).max(FRAME))
+}
+
 /// Work out the jobs needed by the widgets in the given bars.
 pub fn plan(
     tabbar: &TabbarConfig,
@@ -129,7 +145,11 @@ pub fn plan(
                     },
                 );
             }
-            WidgetKind::Text | WidgetKind::Command if def.marquee => faster(&mut out.redraw, FRAME),
+            WidgetKind::Text | WidgetKind::Command if def.marquee => {
+                if let Some(step) = marquee_step(&def) {
+                    faster(&mut out.redraw, step);
+                }
+            }
             _ => {}
         }
         if def.kind == WidgetKind::Command {
@@ -395,7 +415,30 @@ mod tests {
             &status,
             &defs(&[("news", news), ("clock", clock)]),
         );
-        assert_eq!(p.redraw, Some(FRAME));
+        assert_eq!(p.redraw, Some(Duration::from_secs_f32(1.0 / 8.0)));
+    }
+
+    #[test]
+    fn scrolling_text_is_redrawn_once_per_step_and_not_at_all_when_it_fits() {
+        let redraw = |text: &str, speed: f32| {
+            let mut news = WidgetDef::of(WidgetKind::Text);
+            news.marquee = true;
+            news.text = Some(text.into());
+            news.width = Some(10);
+            news.speed = Some(speed);
+            let status = StatusbarConfig {
+                left: Vec::new(),
+                center: vec!["news".into()],
+                right: Vec::new(),
+                ..StatusbarConfig::default()
+            };
+            plan(&TabbarConfig::default(), &status, &defs(&[("news", news)])).redraw
+        };
+        let long = "much longer than ten columns";
+        assert_eq!(redraw(long, 4.0), Some(Duration::from_millis(250)));
+        assert_eq!(redraw(long, 100.0), Some(FRAME));
+        assert_eq!(redraw(long, 0.0), None);
+        assert_eq!(redraw("short", 4.0), None);
     }
 
     #[test]

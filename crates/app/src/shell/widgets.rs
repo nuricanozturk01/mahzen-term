@@ -153,7 +153,6 @@ impl Shell {
         }
         if self.bars.fit_terminal {
             self.sync();
-            self.invalidate_active();
         }
         self.state_dirty = true;
     }

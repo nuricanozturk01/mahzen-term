@@ -8,6 +8,6 @@ pub mod theme;
 pub mod themes;
 
 pub use infocard::{InfoCard, Row as InfoRow, Tone as InfoTone};
-pub use terminal_view::{Metrics, TerminalView, ViewAction};
+pub use terminal_view::{GridCache, Metrics, TerminalView, ViewAction};
 pub use theme::{contrast, mix, Tokens};
 pub use themes::{Theme, ThemeError, Themes};

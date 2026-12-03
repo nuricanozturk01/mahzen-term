@@ -49,7 +49,6 @@ impl Shell {
         self.state_dirty = true;
         self.explorer_focus = false;
         self.sync();
-        self.invalidate_active();
         open.map(|_| Message::Noop)
     }
 
@@ -71,7 +70,6 @@ impl Shell {
             }
             self.state_dirty = true;
             self.sync();
-            self.invalidate_active();
             return;
         }
         let Some(mut rt) = self.runtimes.remove(&old) else {
@@ -89,7 +87,6 @@ impl Shell {
         self.runtimes.insert(new, rt);
         self.state_dirty = true;
         self.sync();
-        self.invalidate_active();
     }
 
     /// The program in a detached pane ended: close its window (the shell is gone, nothing to bring back).
@@ -117,7 +114,6 @@ impl Shell {
         let metrics = self.metrics;
         if let Some(rt) = self.runtimes.get_mut(&key) {
             rt.resize(grid, metrics);
-            rt.cache.clear();
         }
     }
 

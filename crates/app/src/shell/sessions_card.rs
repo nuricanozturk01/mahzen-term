@@ -28,7 +28,6 @@ impl Shell {
         self.sync_sessions_worker();
         if self.bars.fit_terminal {
             self.sync();
-            self.invalidate_active();
         }
         self.state_dirty = true;
     }
@@ -123,7 +122,6 @@ impl Shell {
         }
         self.state_dirty = true;
         self.sync();
-        self.invalidate_active();
     }
 
     /// Click on a session row: go to its pane.

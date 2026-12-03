@@ -29,7 +29,6 @@ impl Shell {
         self.sync_usage_worker();
         if self.bars.fit_terminal {
             self.sync();
-            self.invalidate_active();
         }
         self.state_dirty = true;
     }

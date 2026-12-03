@@ -280,7 +280,6 @@ impl Shell {
                         args,
                     });
                     self.sync();
-                    self.invalidate_active();
                 }
             }
             Action::DeletePod(pod) => {
@@ -310,7 +309,6 @@ impl Shell {
                         args: argv,
                     });
                     self.sync();
-                    self.invalidate_active();
                 }
             }
         }

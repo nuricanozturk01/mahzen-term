@@ -82,7 +82,6 @@ impl Shell {
             None => {
                 self.window.new_tab(kind_for(&path));
                 self.sync();
-                self.invalidate_active();
                 self.focused_key()
             }
         };

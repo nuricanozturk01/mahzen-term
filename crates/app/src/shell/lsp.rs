@@ -961,7 +961,6 @@ impl Shell {
             args,
         });
         self.sync();
-        self.invalidate_active();
     }
 
     /// `lsp.install`: a terminal tab that shows the install command, asks, and only then runs it.

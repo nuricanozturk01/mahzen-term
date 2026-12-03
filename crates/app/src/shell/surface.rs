@@ -117,7 +117,6 @@ impl Shell {
         self.window.new_tab(s.kind());
         self.state_dirty = true;
         self.sync();
-        self.invalidate_active();
     }
 
     /// Show the surface in a window of its own; an already open one is brought to the front instead.

@@ -108,7 +108,6 @@ impl Shell {
                             .collect(),
                     });
                     self.sync();
-                    self.invalidate_active();
                 }
                 Task::none()
             }

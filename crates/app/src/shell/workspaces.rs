@@ -34,7 +34,6 @@ impl Shell {
         self.profile_check = true;
         self.explorer_followed = None;
         self.sync();
-        self.invalidate_active();
     }
 
     // ---- which window shows which workspace -------------------------------------------------------------------

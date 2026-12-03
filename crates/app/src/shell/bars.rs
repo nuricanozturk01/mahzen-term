@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
+use iced::widget::image;
 use iced::widget::{button, column, container, mouse_area, pin, row, stack, text, Space};
 use iced::{border, mouse, window, Alignment, Background, Border, Color, Element, Length, Padding};
 use mahzenterm_core::bars::{StatusbarConfig, TabbarConfig, WidgetDef, WidgetKind, WidgetStyle};
@@ -134,6 +136,47 @@ fn gauge<'a>(pct: f32, fill: Color, t: Tokens) -> Element<'a, Message> {
     .into()
 }
 
+/// Side of the title bar logo, in logical pixels.
+const BRAND_ICON: f32 = 24.0;
+
+/// The application icon for the title bar. Made once: a new handle every frame would repaint it every frame.
+fn brand_icon() -> image::Handle {
+    static ICON: OnceLock<image::Handle> = OnceLock::new();
+    ICON.get_or_init(|| {
+        // Twice the drawn size, so it stays sharp on dense screens; averaged here because the renderer's
+        // bilinear filter alone would alias when shrinking the 128 px original this far.
+        let side = 2 * BRAND_ICON as u32;
+        let pixels = shrink(crate::ICON_RGBA, crate::ICON_SIZE, side);
+        image::Handle::from_rgba(side, side, pixels)
+    })
+    .clone()
+}
+
+/// Area-average a square RGBA picture from `from` to `to` pixels a side, weighting colour by alpha.
+fn shrink(rgba: &[u8], from: u32, to: u32) -> Vec<u8> {
+    let (from, to) = (from as usize, to as usize);
+    let mut out = Vec::with_capacity(to * to * 4);
+    for y in 0..to {
+        for x in 0..to {
+            let (mut sum, mut alpha, mut count) = ([0u32; 3], 0u32, 0u32);
+            for sy in y * from / to..((y + 1) * from).div_ceil(to) {
+                for sx in x * from / to..((x + 1) * from).div_ceil(to) {
+                    let p = &rgba[(sy * from + sx) * 4..][..4];
+                    let a = u32::from(p[3]);
+                    for (s, c) in sum.iter_mut().zip(p) {
+                        *s += u32::from(*c) * a;
+                    }
+                    alpha += a;
+                    count += 1;
+                }
+            }
+            out.extend(sum.map(|s| s.checked_div(alpha).unwrap_or(0) as u8));
+            out.push((alpha / count.max(1)) as u8);
+        }
+    }
+    out
+}
+
 /// Text that scrolls sideways through a window of `cols` characters when it is longer than that.
 fn marquee<'a>(
     txt: &str,
@@ -157,7 +200,8 @@ fn marquee<'a>(
     }
     const GAP: usize = 5;
     let cycle = (n + GAP) as f32 * adv;
-    let offset = (elapsed * speed * adv) % cycle;
+    // Whole columns only: the text then changes `speed` times a second, which is all the redraws it needs.
+    let offset = ((elapsed * speed).floor() * adv) % cycle;
     let gap = " ".repeat(GAP);
     let doubled = format!("{txt}{gap}{txt}{gap}");
     container(pin(text(doubled).size(BAR_TEXT).wrapping(NOWRAP).color(color)).x(-offset))
@@ -210,9 +254,15 @@ impl Shell {
     /// Plain text of a widget, optionally fixed-width or scrolling.
     fn text_area<'a>(&self, txt: &str, def: &WidgetDef, color: Color) -> Element<'a, Message> {
         if def.marquee {
-            let cols = usize::from(def.width.unwrap_or(24));
+            let cols = usize::from(def.width.unwrap_or(crate::feed::DEFAULT_MARQUEE_COLS));
             let elapsed = self.started.elapsed().as_secs_f32();
-            return marquee(txt, cols, color, elapsed, def.speed.unwrap_or(8.0));
+            return marquee(
+                txt,
+                cols,
+                color,
+                elapsed,
+                def.speed.unwrap_or(crate::feed::DEFAULT_MARQUEE_SPEED),
+            );
         }
         let shown = def
             .width
@@ -271,16 +321,9 @@ impl Shell {
 
     fn brand<'a>(&self) -> Element<'a, Message> {
         let t = self.tokens;
-        let logo = container(text("M").size(13).font(fonts::MONO_BOLD).color(t.bg))
-            .width(Length::Fixed(22.0))
-            .height(Length::Fixed(22.0))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(t.accent)),
-                border: Border::default().rounded(6.0),
-                ..container::Style::default()
-            });
+        let logo = image(brand_icon())
+            .width(Length::Fixed(BRAND_ICON))
+            .height(Length::Fixed(BRAND_ICON));
         row![
             logo,
             text(chrome::spaced("MAHZENTERM"))
@@ -898,5 +941,17 @@ mod tests {
     fn clock_survives_a_bad_pattern() {
         assert_eq!(clock_text("%H").len(), 2);
         assert_eq!(clock_text("%Q%"), "bad clock format");
+    }
+
+    #[test]
+    fn shrinking_the_icon_ignores_the_colour_of_transparent_pixels() {
+        let px = [
+            [200, 100, 50, 255],
+            [0, 0, 0, 0],
+            [200, 100, 50, 255],
+            [0, 0, 0, 0],
+        ]
+        .concat();
+        assert_eq!(super::shrink(&px, 2, 1), [200, 100, 50, 127]);
     }
 }

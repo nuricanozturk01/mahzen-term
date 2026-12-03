@@ -34,7 +34,7 @@ cargo install mahzenterm mahzenterm-tf --registry repsy
 Both programs land in `~/.cargo/bin`, which must be on your `PATH`. Check:
 
 ```sh
-mahzenterm --version        # 2.0.0
+mahzenterm --version        # 2.0.1
 tf --version
 ```
 

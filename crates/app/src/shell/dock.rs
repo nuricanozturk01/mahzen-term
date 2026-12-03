@@ -102,7 +102,6 @@ impl Shell {
             self.explorer_focus = true;
         }
         self.sync();
-        self.invalidate_active();
     }
 
     /// With the explorer focused, a split shortcut opens a terminal beside, in the selected folder.
@@ -322,7 +321,6 @@ impl Shell {
         if tab.split(target, axis, kind).is_ok() {
             self.explorer_focus = false;
             self.sync();
-            self.invalidate_active();
         }
     }
 

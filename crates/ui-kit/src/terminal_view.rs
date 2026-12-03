@@ -12,6 +12,7 @@ use iced::{
 };
 use mahzenterm_term::session::{CursorShapeKind, LinkSpan, Mark};
 use mahzenterm_term::{Rgb, Snapshot};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -140,10 +141,93 @@ pub struct Interaction {
 const MULTI_CLICK_MS: u128 = 400;
 const SELECTION_BG: Rgb = Rgb(0x58, 0x5b, 0x70);
 
+/// Everything outside the cells that changes how a row looks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Style {
+    size: Size,
+    cols: u16,
+    metrics: Metrics,
+    bg: Rgb,
+    cursor_color: Rgb,
+    selection: Rgb,
+    found: Rgb,
+    current: Rgb,
+}
+
+#[derive(Debug, Default)]
+struct Row {
+    cache: Cache,
+    cells: Vec<mahzenterm_term::Cell>,
+    cursor: Option<(u16, CursorShapeKind)>,
+}
+
+#[derive(Debug, Default)]
+struct Grid {
+    style: Option<Style>,
+    background: Cache,
+    rows: Vec<Row>,
+    images: Cache,
+    placed: Vec<(u64, u16, i32, u16, u16)>,
+}
+
+impl Grid {
+    /// Drop the geometry of whatever looks different from what was drawn last; returns the rows that did.
+    fn sync(&mut self, snap: &Snapshot, style: Style, focused: bool) -> Vec<u16> {
+        if self.style != Some(style) {
+            self.style = Some(style);
+            self.background.clear();
+            self.images.clear();
+            self.rows.clear();
+        }
+        self.rows.resize_with(usize::from(snap.rows), Row::default);
+        let cols = usize::from(snap.cols);
+        let mut changed = Vec::new();
+        for (y, (row, cells)) in
+            (0u16..).zip(self.rows.iter_mut().zip(snap.cells.chunks(cols.max(1))))
+        {
+            let cursor = snap.cursor.filter(|c| c.row == y).map(|c| {
+                let shape = if focused {
+                    c.shape
+                } else {
+                    CursorShapeKind::Hollow
+                };
+                (c.col, shape)
+            });
+            if row.cells != cells || row.cursor != cursor {
+                row.cells.clear();
+                row.cells.extend_from_slice(cells);
+                row.cursor = cursor;
+                row.cache.clear();
+                changed.push(y);
+            }
+        }
+        let placed = snap
+            .images
+            .iter()
+            .map(|i| (i.image.id, i.col, i.row, i.cols, i.rows));
+        if !placed.clone().eq(self.placed.iter().copied()) {
+            self.placed = placed.collect();
+            self.images.clear();
+        }
+        changed
+    }
+}
+
+/// Rendered geometry of one pane, kept per row: only rows that changed are shaped and painted again, which also
+/// keeps the damaged screen area (and so the CPU renderer's work) down to those rows.
+#[derive(Debug, Default)]
+pub struct GridCache(RefCell<Grid>);
+
+impl GridCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// The terminal widget. Create one per frame in `view`.
 pub struct TerminalView<'a, Message> {
     snapshot: &'a Snapshot,
-    cache: &'a Cache,
+    cache: &'a GridCache,
     metrics: Metrics,
     focused: bool,
     selection: Rgb,
@@ -156,7 +240,7 @@ pub struct TerminalView<'a, Message> {
 impl<'a, Message: 'a> TerminalView<'a, Message> {
     pub fn new(
         snapshot: &'a Snapshot,
-        cache: &'a Cache,
+        cache: &'a GridCache,
         metrics: Metrics,
         on_action: impl Fn(ViewAction) -> Message + 'a,
     ) -> Self {
@@ -457,11 +541,9 @@ impl<Message> canvas::Program<Message> for TerminalView<'_, Message> {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let geometry = self.cache.draw(renderer, bounds.size(), |frame| {
-            self.paint(frame, bounds.size());
-        });
+        let mut layers = self.grid_layers(renderer, bounds.size());
         let Some(link) = state.hover.as_ref().filter(|_| state.command) else {
-            return vec![geometry];
+            return layers;
         };
         // The hovered link is underlined on a separate layer, so the cached terminal geometry stays valid.
         let m = self.metrics;
@@ -474,7 +556,8 @@ impl<Message> canvas::Program<Message> for TerminalView<'_, Message> {
             Size::new(f32::from(link.end - link.start + 1) * m.cell_width, 2.0),
             color(self.link),
         );
-        vec![geometry, overlay.into_geometry()]
+        layers.push(overlay.into_geometry());
+        layers
     }
 
     fn mouse_interaction(
@@ -492,17 +575,51 @@ impl<Message> canvas::Program<Message> for TerminalView<'_, Message> {
 }
 
 impl<Message> TerminalView<'_, Message> {
-    fn paint(&self, frame: &mut Frame, size: Size) {
+    /// Background, one layer per row, then images; unchanged ones come straight from the cache.
+    fn grid_layers(&self, renderer: &Renderer, size: Size) -> Vec<Geometry> {
         let snap = self.snapshot;
         let m = self.metrics;
-        frame.fill_rectangle(Point::ORIGIN, size, color(snap.bg));
+        let mut grid = self.cache.0.borrow_mut();
+        let style = Style {
+            size,
+            cols: snap.cols,
+            metrics: m,
+            bg: snap.bg,
+            cursor_color: snap.cursor_color,
+            selection: self.selection,
+            found: self.found,
+            current: self.current,
+        };
+        grid.sync(snap, style, self.focused);
+        let mut layers = Vec::with_capacity(grid.rows.len() + 3);
+        layers.push(grid.background.draw(renderer, size, |frame| {
+            frame.fill_rectangle(Point::ORIGIN, size, color(snap.bg));
+        }));
+        for (y, row) in (0u16..).zip(&grid.rows) {
+            let area = Rectangle::new(
+                Point::new(0.0, f32::from(y) * m.cell_height),
+                Size::new(size.width, m.cell_height),
+            );
+            layers.push(row.cache.draw_with_bounds(renderer, area, |frame| {
+                self.paint_row(frame, y);
+            }));
+        }
+        layers.push(grid.images.draw(renderer, size, |frame| {
+            self.paint_images(frame);
+        }));
+        layers
+    }
+
+    fn paint_row(&self, frame: &mut Frame, row: u16) {
+        let snap = self.snapshot;
+        let m = self.metrics;
         let marks = Marks {
             selection: self.selection,
             found: self.found,
             current: self.current,
         };
 
-        for row in 0..snap.rows {
+        {
             let y = f32::from(row) * m.cell_height;
 
             // Background runs.
@@ -579,6 +696,14 @@ impl<Message> TerminalView<'_, Message> {
             }
         }
 
+        if let Some(cur) = snap.cursor.filter(|c| c.row == row) {
+            self.paint_cursor(frame, cur);
+        }
+    }
+
+    fn paint_images(&self, frame: &mut Frame) {
+        let snap = self.snapshot;
+        let m = self.metrics;
         // Images (Kitty graphics, iTerm2) cover the cells they were placed on.
         for img in &snap.images {
             let bounds = Rectangle::new(
@@ -593,8 +718,12 @@ impl<Message> TerminalView<'_, Message> {
             );
             frame.draw_image(bounds, canvas::Image::new(image_handle(&img.image)));
         }
+    }
 
-        if let Some(cur) = snap.cursor {
+    fn paint_cursor(&self, frame: &mut Frame, cur: mahzenterm_term::session::Cursor) {
+        let snap = self.snapshot;
+        let m = self.metrics;
+        {
             let x = f32::from(cur.col) * m.cell_width;
             let y = f32::from(cur.row) * m.cell_height;
             let accent = color(snap.cursor_color);
@@ -803,5 +932,50 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(1, '\u{2500}'), (2, '\u{2502}')]
         );
+    }
+
+    #[test]
+    fn only_rows_that_look_different_are_painted_again() {
+        use mahzenterm_term::session::Cursor;
+        let mut snap = Snapshot {
+            cols: 2,
+            rows: 3,
+            cells: vec![cell('a', FG, CellFlags::default()); 6],
+            cursor: None,
+            bg: Rgb(0, 0, 0),
+            cursor_color: FG,
+            display_offset: 0,
+            links: Vec::new(),
+            images: Vec::new(),
+            mouse: Default::default(),
+        };
+        let style = Style {
+            size: Size::new(20.0, 39.0),
+            cols: 2,
+            metrics: Metrics::for_font_size(10.0),
+            bg: Rgb(0, 0, 0),
+            cursor_color: FG,
+            selection: FG,
+            found: FG,
+            current: FG,
+        };
+        let mut grid = Grid::default();
+        assert_eq!(grid.sync(&snap, style, true), [0, 1, 2]);
+        assert!(grid.sync(&snap, style, true).is_empty());
+        snap.cells[3] = cell('b', RED, CellFlags::default());
+        assert_eq!(grid.sync(&snap, style, true), [1]);
+        snap.cursor = Some(Cursor {
+            col: 0,
+            row: 2,
+            shape: CursorShapeKind::Block,
+        });
+        assert_eq!(grid.sync(&snap, style, true), [2]);
+        assert_eq!(
+            grid.sync(&snap, style, false),
+            [2],
+            "focus changes the cursor"
+        );
+        let themed = Style { bg: RED, ..style };
+        assert_eq!(grid.sync(&snap, themed, false), [0, 1, 2]);
     }
 }
