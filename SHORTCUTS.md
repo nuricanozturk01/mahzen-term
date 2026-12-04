@@ -109,4 +109,4 @@ Logins stay in the config folder (`tf web --private` for a throw-away profile).
 - Settings live in `~/Library/Application Support/mahzenterm`. Programs started from Finder find Homebrew tools by themselves.
 
 On **Linux Mint / GNOME** the desktop takes `Ctrl+Alt+Arrows`: use `Alt+Shift+Arrows` for pane focus. On **KDE** use
-`Ctrl+Alt+Shift+D` to detach a pane. On **Windows** the browser falls back to the text browser (no raw terminal mode).
+`Ctrl+Alt+Shift+D` to detach a pane. On **Windows** keep `conpty.dll` and `OpenConsole.exe` from the zip next to `mahzenterm.exe` for the browser.

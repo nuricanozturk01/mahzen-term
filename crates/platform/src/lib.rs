@@ -1,5 +1,6 @@
 //! OS abstraction: PTY, shell detection, directories, clipboard.
 
+pub mod console;
 pub mod notify;
 pub mod proc;
 pub mod sysstats;
@@ -425,7 +426,8 @@ pub fn release_free_memory() {
     }
 }
 
-/// Ask the system to kill a child process when this one dies, whatever the way (even `kill -9`). Linux only; elsewhere
+/// Ask the system to kill a child process when this one dies, whatever the way (even `kill -9`). Call before
+/// spawning. Linux and Windows (where this process and all its children go into a job that ends with it); elsewhere
 /// it does nothing and the child is stopped by its owner's normal shutdown.
 #[allow(unsafe_code)]
 pub fn die_with_parent(command: &mut std::process::Command) {
@@ -445,8 +447,39 @@ pub fn die_with_parent(command: &mut std::process::Command) {
             });
         }
     }
+    #[cfg(windows)]
+    end_children_with_this_process();
     #[cfg(not(target_os = "linux"))]
     let _ = command;
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn end_children_with_this_process() {
+    use windows_sys::Win32::System::JobObjects::*;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: null attributes and name are allowed; `info` is a valid, fully initialised structure of the size
+        // passed. The job handle is never closed on purpose: the system closes it when this process ends.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&info).cast(),
+                std::mem::size_of_val(&info) as u32,
+            ) != 0
+            {
+                AssignProcessToJobObject(job, GetCurrentProcess());
+            }
+        }
+    });
 }
 
 #[cfg(all(test, unix))]

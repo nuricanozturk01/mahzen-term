@@ -15,7 +15,7 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
-mahzenterm-core = { path = "../../crates/core", version = "2.1.0", registry = "repsy" }
+mahzenterm-core = { path = "../../crates/core", version = "2.1.1", registry = "repsy" }
 regex = "1"
 
 [dev-dependencies]

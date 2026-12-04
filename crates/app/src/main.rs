@@ -1,5 +1,8 @@
 //! MahzenTerm application entry point.
 
+// Windows: a window program, so no console window opens next to it (ignored elsewhere).
+#![windows_subsystem = "windows"]
+
 mod chrome;
 mod commands;
 mod feed;
@@ -32,6 +35,7 @@ pub(crate) fn app_icon() -> Option<iced::window::Icon> {
 
 fn run() -> anyhow::Result<()> {
     if std::env::args().any(|a| a == "--version" || a == "-V") {
+        mahzenterm_platform::console::attach_parent_console();
         println!(
             "{} {} - {}",
             mahzenterm_core::NAME,
@@ -40,6 +44,7 @@ fn run() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    mahzenterm_platform::console::hide_child_consoles();
     // A program started from the desktop has a bare PATH: make the usual tool folders visible to everything it starts.
     mahzenterm_platform::add_tool_dirs_to_path();
     mahzenterm_platform::check_display()?;

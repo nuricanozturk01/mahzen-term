@@ -5,6 +5,7 @@
 //! disk. A web link is only opened after the user confirmed it (the address is shown), ffmpeg is limited to the protocols
 //! the source needs, and every external program is a plain argument list, never a shell line.
 
+use mahzenterm_platform::console::RawConsole;
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -169,8 +170,10 @@ pub fn parse_keys(bytes: &[u8]) -> Vec<Key> {
 }
 
 /// How the terminal is put in raw mode and back, through `stty` (the terminal keeps its own settings otherwise).
+/// A Windows console is switched through the system instead.
 pub(crate) struct RawMode {
     saved: Option<String>,
+    _console: Option<RawConsole>,
 }
 
 impl RawMode {
@@ -180,6 +183,9 @@ impl RawMode {
 
     /// Whether the terminal can be put in raw mode (`stty` exists and answers).
     pub(crate) fn available() -> bool {
+        if RawConsole::available() {
+            return true;
+        }
         Command::new("stty")
             .arg("-g")
             .stdin(Stdio::inherit())
@@ -189,6 +195,12 @@ impl RawMode {
 
     /// Raw mode plus `extra` stty settings (`web` also wants Ctrl+Q, Ctrl+C and the rest as plain keys).
     pub(crate) fn enter_with(extra: &[&str]) -> Self {
+        if let Some(console) = RawConsole::enter() {
+            return Self {
+                saved: None,
+                _console: Some(console),
+            };
+        }
         let saved = Command::new("stty")
             .arg("-g")
             .stdin(Stdio::inherit())
@@ -203,7 +215,10 @@ impl RawMode {
                 .stdin(Stdio::inherit())
                 .status();
         }
-        Self { saved }
+        Self {
+            saved,
+            _console: None,
+        }
     }
 }
 
@@ -703,7 +718,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let mut b = [0u8; 8];
             while let Ok(n) = stdin.read(&mut b) {
                 if n == 0 {
-                    break;
+                    if mahzenterm_platform::console::empty_read_is_end() {
+                        break;
+                    }
+                    continue;
                 }
                 for k in parse_keys(&b[..n]) {
                     if tx.send(k).is_err() {

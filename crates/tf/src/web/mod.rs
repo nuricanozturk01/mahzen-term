@@ -1259,7 +1259,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         return Err(why.into());
     };
-    // The page is read key by key, which needs `stty` (Unix terminals).
+    // The page is read key by key: `stty` on Unix terminals, the console mode on Windows.
     if !RawMode::available() {
         let why = "this terminal cannot be switched to key-by-key input (`stty` is missing); the real browser needs it";
         if a.fallback {
@@ -1373,7 +1373,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let mut stdin = std::io::stdin().lock();
         let mut b = [0u8; 4096];
         while let Ok(n) = stdin.read(&mut b) {
-            if n == 0 || tx.send(Msg::Input(b[..n].to_vec())).is_err() {
+            if n == 0 {
+                if mahzenterm_platform::console::empty_read_is_end() {
+                    break;
+                }
+                continue;
+            }
+            if tx.send(Msg::Input(b[..n].to_vec())).is_err() {
                 break;
             }
         }

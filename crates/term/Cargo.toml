@@ -21,7 +21,7 @@ portable-pty = "0.9.0"
 thiserror = "2.0.21"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
-mahzenterm-platform = { path = "../platform", version = "2.1.0", registry = "repsy" }
+mahzenterm-platform = { path = "../platform", version = "2.1.1", registry = "repsy" }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false }
