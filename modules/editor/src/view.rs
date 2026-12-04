@@ -335,7 +335,10 @@ impl<M> Canvas<'_, M> {
                 );
             }
             frame.fill_text(Text {
-                content: line.clone(),
+                content: line
+                    .chars()
+                    .take(((size.width - x) / cw - 1.0).max(0.0) as usize)
+                    .collect(),
                 position: Point::new(x + cw, ry),
                 color: if *selected || st.hover.is_some() || st.signature.is_some() {
                     t.text
@@ -359,7 +362,9 @@ impl<M> Canvas<'_, M> {
         frame.fill_rectangle(Point::ORIGIN, size, t.bg);
         let gutter = self.gutter();
         let digits = gutter_digits(buf.line_count());
-        let rows = (size.height / ch).floor() as usize + 1;
+        // Whole rows and columns only: a partial one would be drawn over the status line or the next pane.
+        let rows = (size.height / ch).floor() as usize;
+        let max_cols = ((size.width - gutter) / cw).floor().max(0.0) as usize;
         let (cur_line, _) = buf.line_col(buf.cursor());
         // Is a block comment open where the screen starts?
         let mut in_block = false;
@@ -490,7 +495,7 @@ impl<M> Canvas<'_, M> {
                     col += width;
                     continue;
                 }
-                for (at, part) in cut_columns(col, &piece, covered) {
+                for (at, part) in visible_parts(col, &piece, covered, max_cols) {
                     frame.fill_text(Text {
                         content: part,
                         position: Point::new(gutter + at as f32 * cw, y),
@@ -615,6 +620,20 @@ fn cut_columns(col: usize, piece: &str, hole: Option<(usize, usize)>) -> Vec<(us
         out.push((cur_col, cur));
     }
     out
+}
+
+/// [`cut_columns`] limited to the first `max` columns. Canvas text is not clipped by every renderer, so text that
+/// does not fit the pane must not be drawn at all.
+fn visible_parts(
+    col: usize,
+    piece: &str,
+    hole: Option<(usize, usize)>,
+    max: usize,
+) -> Vec<(usize, String)> {
+    cut_columns(col, piece, hole)
+        .into_iter()
+        .flat_map(|(at, part)| cut_columns(at, &part, Some((max, usize::MAX))))
+        .collect()
 }
 
 /// Rows of a popup list and columns of its text.
@@ -782,6 +801,24 @@ pub fn view<'a, M: Clone + 'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nothing_is_drawn_past_the_pane() {
+        assert_eq!(
+            visible_parts(2, "abcdef", None, 5),
+            vec![(2, "abc".to_owned())]
+        );
+        assert!(visible_parts(7, "abc", None, 5).is_empty());
+        // A wide character that would cross the edge is left out.
+        assert_eq!(
+            visible_parts(0, "a\u{4e2d}", None, 2),
+            vec![(0, "a".to_owned())]
+        );
+        assert_eq!(
+            visible_parts(0, "abcdef", Some((1, 2)), 4),
+            vec![(0, "a".to_owned()), (2, "cd".to_owned())]
+        );
+    }
+
     #[test]
     fn text_under_a_popup_is_cut_out_and_the_rest_keeps_its_columns() {
         assert_eq!(

@@ -20,20 +20,20 @@ gpu = ["iced/wgpu"]
 
 [dependencies]
 iced = { workspace = true }
-mahzenterm-core = { path = "../core", version = "2.1.1", registry = "repsy" }
-mahzenterm-explorer = { path = "../../modules/explorer", version = "2.1.1", registry = "repsy" }
-mahzenterm-editor = { path = "../../modules/editor", version = "2.1.1", registry = "repsy" }
-mahzenterm-editor-bridge = { path = "../../modules/editor-bridge", version = "2.1.1", registry = "repsy" }
-mahzenterm-ai-usage = { path = "../../modules/ai-usage", version = "2.1.1", registry = "repsy" }
-mahzenterm-ai-sessions = { path = "../../modules/ai-sessions", version = "2.1.1", registry = "repsy" }
-mahzenterm-config-switcher = { path = "../../modules/config-switcher", version = "2.1.1", registry = "repsy" }
-mahzenterm-kubernetes = { path = "../../modules/kubernetes", version = "2.1.1", registry = "repsy" }
-mahzenterm-tui-store = { path = "../../modules/tui-store", version = "2.1.1", registry = "repsy" }
-mahzenterm-docker = { path = "../../modules/docker", version = "2.1.1", registry = "repsy" }
-mahzenterm-lsp = { path = "../../modules/lsp", version = "2.1.1", registry = "repsy" }
-mahzenterm-plugins = { path = "../../modules/plugins", version = "2.1.1", registry = "repsy" }
-mahzenterm-project-search = { path = "../../modules/project-search", version = "2.1.1", registry = "repsy" }
-mahzenterm-git = { path = "../../modules/git", version = "2.1.1", registry = "repsy" }
+mahzenterm-core = { path = "../core", version = "2.1.2", registry = "repsy" }
+mahzenterm-explorer = { path = "../../modules/explorer", version = "2.1.2", registry = "repsy" }
+mahzenterm-editor = { path = "../../modules/editor", version = "2.1.2", registry = "repsy" }
+mahzenterm-editor-bridge = { path = "../../modules/editor-bridge", version = "2.1.2", registry = "repsy" }
+mahzenterm-ai-usage = { path = "../../modules/ai-usage", version = "2.1.2", registry = "repsy" }
+mahzenterm-ai-sessions = { path = "../../modules/ai-sessions", version = "2.1.2", registry = "repsy" }
+mahzenterm-config-switcher = { path = "../../modules/config-switcher", version = "2.1.2", registry = "repsy" }
+mahzenterm-kubernetes = { path = "../../modules/kubernetes", version = "2.1.2", registry = "repsy" }
+mahzenterm-tui-store = { path = "../../modules/tui-store", version = "2.1.2", registry = "repsy" }
+mahzenterm-docker = { path = "../../modules/docker", version = "2.1.2", registry = "repsy" }
+mahzenterm-lsp = { path = "../../modules/lsp", version = "2.1.2", registry = "repsy" }
+mahzenterm-plugins = { path = "../../modules/plugins", version = "2.1.2", registry = "repsy" }
+mahzenterm-project-search = { path = "../../modules/project-search", version = "2.1.2", registry = "repsy" }
+mahzenterm-git = { path = "../../modules/git", version = "2.1.2", registry = "repsy" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -41,9 +41,9 @@ toml = "0.9"
 tokio = { version = "1", features = ["rt", "time", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-mahzenterm-platform = { path = "../platform", version = "2.1.1", registry = "repsy" }
-mahzenterm-term = { path = "../term", version = "2.1.1", registry = "repsy" }
-mahzenterm-ui-kit = { path = "../ui-kit", version = "2.1.1", registry = "repsy" }
+mahzenterm-platform = { path = "../platform", version = "2.1.2", registry = "repsy" }
+mahzenterm-term = { path = "../term", version = "2.1.2", registry = "repsy" }
+mahzenterm-ui-kit = { path = "../ui-kit", version = "2.1.2", registry = "repsy" }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 
 [dev-dependencies]

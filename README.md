@@ -10,7 +10,9 @@ A fast native terminal with an editor, file explorer, browser and DevOps panels 
 Linux · macOS · Windows · written in Rust
 </p>
 
-![File explorer, code editor and terminal side by side](images/hero.png)
+<p align="center">
+  <img src="images/main.png" width="100%" alt="MahzenTerm with the file explorer, terminals, a web page, a PDF and the Kubernetes and token cards in one window">
+</p>
 
 ## Why MahzenTerm
 
@@ -30,6 +32,10 @@ Linux · macOS · Windows · written in Rust
 | **Files** | Explorer with Git marks; opens documents, PDF, images, video and archives |
 | **Browser** | Chrome inside a pane, plus a light text browser |
 | **Panels** | Git, Docker, Kubernetes, AI session and token cards, app store for terminal tools |
+
+### Files, code and terminal side by side
+
+![File explorer, code editor and terminal side by side](images/hero.png)
 
 ### Code with language servers
 
