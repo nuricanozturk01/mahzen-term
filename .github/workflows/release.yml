@@ -1,8 +1,8 @@
 name: Release
 
 # Builds MahzenTerm (`mahzenterm`) and its helper `tf` for Linux x86_64, macOS arm64 and Windows x86_64.
-# - Push a tag like `v2.0.0`: builds everything and publishes a GitHub release with the archives and SHA256SUMS.
-# - "Run workflow" (manual): builds everything and keeps the archives as workflow artifacts, no release.
+# - Push a tag like `v2.0.0`: builds everything and publishes a GitHub release with the .exe (+ conpty.dll, OpenConsole.exe), .dmg, .deb and SHA256SUMS.
+# - "Run workflow" (manual): builds everything and keeps the packages as workflow artifacts, no release.
 
 on:
   push:
@@ -30,15 +30,15 @@ jobs:
           - name: linux-x86_64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            archive: tar.gz
+            archive: deb
           - name: macos-aarch64
             os: macos-15
             target: aarch64-apple-darwin
-            archive: tar.gz
+            archive: dmg
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            archive: zip
+            archive: exe
     steps:
       - uses: actions/checkout@v7
 
@@ -60,49 +60,99 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p mahzenterm -p mahzenterm-tf
 
-      - name: Package (Linux and macOS)
-        if: matrix.archive == 'tar.gz'
+      - name: Version
+        id: ver
+        shell: bash
+        run: echo "version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Package (Linux .deb)
+        if: matrix.archive == 'deb'
         shell: bash
         run: |
           set -euo pipefail
-          name="mahzenterm-${{ matrix.name }}"
-          mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/mahzenterm" "dist/$name/mahzenterm"
-          cp "target/${{ matrix.target }}/release/tf" "dist/$name/tf"
-          cp README.md LICENSE-APACHE LICENSE-MIT "dist/$name/"
-          # Icons and desktop entry (Linux: copy `share/` into ~/.local/share; macOS: the .icns is for a future .app bundle).
-          mkdir -p "dist/$name/share/icons/hicolor/256x256/apps" "dist/$name/share/icons/hicolor/512x512/apps" "dist/$name/share/applications"
-          cp assets/icon/png/256x256.png "dist/$name/share/icons/hicolor/256x256/apps/mahzenterm.png"
-          cp assets/icon/png/512x512.png "dist/$name/share/icons/hicolor/512x512/apps/mahzenterm.png"
-          cp assets/icon/mahzenterm.svg "dist/$name/share/icons/mahzenterm.svg"
-          cp assets/icon/mahzenterm.icns "dist/$name/share/icons/mahzenterm.icns"
-          cp assets/linux/mahzenterm.desktop "dist/$name/share/applications/mahzenterm.desktop"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          v="${{ steps.ver.outputs.version }}"
+          root="pkg/mahzenterm_${v}_amd64"
+          install -Dm755 "target/${{ matrix.target }}/release/mahzenterm" "$root/usr/bin/mahzenterm"
+          install -Dm755 "target/${{ matrix.target }}/release/tf" "$root/usr/bin/tf"
+          install -Dm644 assets/linux/mahzenterm.desktop "$root/usr/share/applications/mahzenterm.desktop"
+          install -Dm644 assets/icon/png/256x256.png "$root/usr/share/icons/hicolor/256x256/apps/mahzenterm.png"
+          install -Dm644 assets/icon/png/512x512.png "$root/usr/share/icons/hicolor/512x512/apps/mahzenterm.png"
+          install -Dm644 assets/icon/mahzenterm.svg "$root/usr/share/icons/hicolor/scalable/apps/mahzenterm.svg"
+          install -Dm644 LICENSE-APACHE "$root/usr/share/doc/mahzenterm/LICENSE-APACHE"
+          install -Dm644 LICENSE-MIT "$root/usr/share/doc/mahzenterm/LICENSE-MIT"
+          mkdir -p "$root/DEBIAN"
+          cat > "$root/DEBIAN/control" <<EOF
+          Package: mahzenterm
+          Version: $v
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: MahzenTerm <canozturk309@gmail.com>
+          Depends: libc6, libxkbcommon0, libwayland-client0, libx11-6, libvulkan1
+          Description: Terminal, editor, browser and workspace in one window
+           MahzenTerm is a native GPU terminal and workspace. Includes the tf helper.
+          EOF
+          mkdir -p dist
+          dpkg-deb --build --root-owner-group "$root" "dist/mahzenterm_${v}_amd64.deb"
           cd dist
-          if command -v sha256sum >/dev/null 2>&1; then sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"; else shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"; fi
+          sha256sum "mahzenterm_${v}_amd64.deb" > "mahzenterm_${v}_amd64.deb.sha256"
 
-      - name: Package (Windows)
-        if: matrix.archive == 'zip'
+      - name: Package (macOS .dmg)
+        if: matrix.archive == 'dmg'
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="${{ steps.ver.outputs.version }}"
+          app="dmg/MahzenTerm.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
+          cp "target/${{ matrix.target }}/release/mahzenterm" "$app/Contents/MacOS/mahzenterm"
+          cp "target/${{ matrix.target }}/release/tf" "$app/Contents/MacOS/tf"
+          cp assets/icon/mahzenterm.icns "$app/Contents/Resources/mahzenterm.icns"
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>MahzenTerm</string>
+            <key>CFBundleDisplayName</key><string>MahzenTerm</string>
+            <key>CFBundleIdentifier</key><string>com.mahzenterm.app</string>
+            <key>CFBundleExecutable</key><string>mahzenterm</string>
+            <key>CFBundleIconFile</key><string>mahzenterm</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$v</string>
+            <key>CFBundleVersion</key><string>$v</string>
+            <key>LSMinimumSystemVersion</key><string>12.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          EOF
+          # Ad-hoc signature: required for arm64 binaries to launch (users still approve Gatekeeper once).
+          codesign --force --deep --sign - "$app"
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname "MahzenTerm" -srcfolder dmg -ov -format UDZO "dist/MahzenTerm-${v}-aarch64.dmg"
+          cd dist
+          shasum -a 256 "MahzenTerm-${v}-aarch64.dmg" > "MahzenTerm-${v}-aarch64.dmg.sha256"
+
+      - name: Package (Windows .exe)
+        if: matrix.archive == 'exe'
         shell: pwsh
         run: |
-          $name = "mahzenterm-${{ matrix.name }}"
-          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/mahzenterm.exe" "dist/$name/mahzenterm.exe"
-          Copy-Item "target/${{ matrix.target }}/release/tf.exe" "dist/$name/tf.exe"
-          Copy-Item "assets/icon/mahzenterm.ico" "dist/$name/mahzenterm.ico"
-          Copy-Item README.md, LICENSE-APACHE, LICENSE-MIT "dist/$name/"
-          # Microsoft's current ConPTY (MIT), next to the program: the one inside Windows may drop the picture
+          $v = "${{ steps.ver.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $out = "mahzenterm-$v-x86_64.exe"
+          Copy-Item "target/${{ matrix.target }}/release/mahzenterm.exe" "dist/$out"
+          # Microsoft's current ConPTY (MIT). Must sit next to the .exe: the one inside Windows may drop the picture
           # sequences that `tf web` and the viewers draw with.
-          $version = "1.24.261001001"
-          $sha256 = "4d6aaddc1d2385c9f5897df28f33879f699f8f2783315d5204cf3d8c3616ac5f"
+          $conptyVersion = "1.24.261001001"
+          $conptySha256 = "4d6aaddc1d2385c9f5897df28f33879f699f8f2783315d5204cf3d8c3616ac5f"
           $package = "microsoft.windows.console.conpty"
-          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$package/$version/$package.$version.nupkg" -OutFile conpty.zip
-          if ((Get-FileHash conpty.zip -Algorithm SHA256).Hash.ToLower() -ne $sha256) { throw "ConPTY package: wrong SHA-256" }
+          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$package/$conptyVersion/$package.$conptyVersion.nupkg" -OutFile conpty.zip
+          if ((Get-FileHash conpty.zip -Algorithm SHA256).Hash.ToLower() -ne $conptySha256) { throw "ConPTY package: wrong SHA-256" }
           Expand-Archive conpty.zip -DestinationPath conpty
-          Copy-Item "conpty/runtimes/win-x64/native/conpty.dll", "conpty/build/native/runtimes/x64/OpenConsole.exe" "dist/$name/"
-          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
-          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $name.zip" | Out-File -FilePath "dist/$name.zip.sha256" -Encoding ascii
+          Copy-Item "conpty/runtimes/win-x64/native/conpty.dll", "conpty/build/native/runtimes/x64/OpenConsole.exe" dist/
+          # One checksum file per release file.
+          foreach ($f in @($out, "conpty.dll", "OpenConsole.exe")) {
+            $hash = (Get-FileHash "dist/$f" -Algorithm SHA256).Hash.ToLower()
+            "$hash  $f" | Out-File -FilePath "dist/$f.sha256" -Encoding ascii
+          }
 
       - name: Smoke test (the binaries start)
         shell: bash
@@ -116,8 +166,10 @@ jobs:
         with:
           name: mahzenterm-${{ matrix.name }}
           path: |
-            dist/*.tar.gz
-            dist/*.zip
+            dist/*.deb
+            dist/*.dmg
+            dist/*.exe
+            dist/*.dll
             dist/*.sha256
           if-no-files-found: error
           retention-days: 14
@@ -144,7 +196,9 @@ jobs:
       - uses: softprops/action-gh-release@v3
         with:
           files: |
-            artifacts/*.tar.gz
-            artifacts/*.zip
+            artifacts/*.deb
+            artifacts/*.dmg
+            artifacts/*.exe
+            artifacts/*.dll
             artifacts/SHA256SUMS
           generate_release_notes: true
