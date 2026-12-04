@@ -19,7 +19,7 @@ name = "tf"
 path = "src/main.rs"
 
 [dependencies]
-mahzenterm-viewer = { path = "../../modules/viewer", version = "2.0.1", registry = "repsy" }
+mahzenterm-viewer = { path = "../../modules/viewer", version = "2.1.0", registry = "repsy" }
 terminal_size = "0.4"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "tga", "pnm", "qoi"] }
@@ -30,10 +30,10 @@ scraper = "0.29.0"
 url = "2.5.9"
 encoding_rs = "0.8.44"
 unicode-width = "0.2.3"
-mahzenterm-platform = { path = "../platform", version = "2.0.1", registry = "repsy" }
+mahzenterm-platform = { path = "../platform", version = "2.1.0", registry = "repsy" }
 ego-tree = "0.11.1"
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 sha2 = "0.11.3"
 
 [dev-dependencies]
-mahzenterm-term = { path = "../term", version = "2.0.1", registry = "repsy" }
+mahzenterm-term = { path = "../term", version = "2.1.0", registry = "repsy" }

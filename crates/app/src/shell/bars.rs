@@ -1,6 +1,6 @@
 //! The tab bar and status bar: both are rows of widgets chosen by the user's config.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
@@ -45,12 +45,26 @@ pub(super) struct Bars {
     pub fit_terminal: bool,
 }
 
+/// With reduced motion, scrolling text stands still, cut to the same width.
+fn still_if_reduced(
+    mut widgets: BTreeMap<String, WidgetDef>,
+    reduced: bool,
+) -> BTreeMap<String, WidgetDef> {
+    if reduced {
+        for def in widgets.values_mut().filter(|d| d.marquee) {
+            def.marquee = false;
+            def.width.get_or_insert(crate::feed::DEFAULT_MARQUEE_COLS);
+        }
+    }
+    widgets
+}
+
 impl Bars {
     pub fn from_config(c: &Config) -> Self {
         Self {
             tabbar: c.tabbar.clone(),
             statusbar: c.statusbar.clone(),
-            widgets: c.widgets.clone(),
+            widgets: still_if_reduced(c.widgets.clone(), c.appearance.reduced_motion),
             custom_titlebar: c.window.custom_titlebar,
             fit_terminal: c.window.fit_terminal_around_widgets,
         }
@@ -307,6 +321,18 @@ impl Shell {
                 .color(color.unwrap_or(t.text)),
             widest,
         );
+        if def.style == WidgetStyle::Graph {
+            let samples = match label {
+                "CPU" => &self.history.cpu,
+                _ => &self.history.mem,
+            };
+            let graph = text(sparkline(samples))
+                .size(BAR_TEXT)
+                .wrapping(NOWRAP)
+                .color(tone);
+            let inner = row![graph, value].spacing(7).align_y(Alignment::Center);
+            return self.compose(def, label, inner.into());
+        }
         let inner: Element<'a, Message> =
             if matches!(def.style, WidgetStyle::Text | WidgetStyle::Chip) {
                 value
@@ -924,9 +950,78 @@ pub(super) fn problem_chip<'a>(label: String, t: Tokens) -> Element<'a, Message>
         .into()
 }
 
+/// Samples shown by a graph widget.
+const GRAPH_SAMPLES: usize = 20;
+
+/// Recent system load, kept by the program so that no script has to be run for a graph.
+#[derive(Debug, Default)]
+pub struct History {
+    cpu: VecDeque<f32>,
+    mem: VecDeque<f32>,
+}
+
+impl History {
+    pub fn push(&mut self, cpu: f32, mem: f32) {
+        for (ring, value) in [(&mut self.cpu, cpu), (&mut self.mem, mem)] {
+            if ring.len() == GRAPH_SAMPLES {
+                ring.pop_front();
+            }
+            ring.push_back(value);
+        }
+    }
+}
+
+/// Percentages as block characters, always `GRAPH_SAMPLES` wide so the widgets beside it do not move.
+fn sparkline(samples: &VecDeque<f32>) -> String {
+    const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let missing = GRAPH_SAMPLES.saturating_sub(samples.len());
+    std::iter::repeat_n(' ', missing)
+        .chain(samples.iter().map(|v| {
+            let level = (v.clamp(0.0, 100.0) / 100.0 * 7.0).round() as usize;
+            LEVELS.get(level).copied().unwrap_or('█')
+        }))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_graph_keeps_a_fixed_width_and_only_the_latest_samples() {
+        let mut h = History::default();
+        h.push(0.0, 50.0);
+        h.push(100.0, 50.0);
+        let line = sparkline(&h.cpu);
+        assert_eq!(line.chars().count(), GRAPH_SAMPLES);
+        assert!(line.ends_with("▁█"));
+        for _ in 0..GRAPH_SAMPLES * 2 {
+            h.push(100.0, 0.0);
+        }
+        assert_eq!(h.cpu.len(), GRAPH_SAMPLES);
+        assert_eq!(sparkline(&h.cpu), "█".repeat(GRAPH_SAMPLES));
+    }
+
+    #[test]
+    fn reduced_motion_stops_scrolling_text_and_its_redraws() {
+        let mut config = Config::default();
+        let mut news = WidgetDef::of(WidgetKind::Text);
+        news.text = Some("a headline far longer than the space it is given in the bar".into());
+        news.marquee = true;
+        config.widgets.insert("news".into(), news);
+        config.statusbar.left = vec!["news".into()];
+        config.statusbar.center = Vec::new();
+        config.statusbar.right = Vec::new();
+        let moving = Bars::from_config(&config);
+        let plan = |b: &Bars| crate::feed::plan(&b.tabbar, &b.statusbar, &b.widgets).redraw;
+        assert!(plan(&moving).is_some());
+
+        config.appearance.reduced_motion = true;
+        let still = Bars::from_config(&config);
+        assert!(!still.widgets["news"].marquee);
+        assert_eq!(still.widgets["news"].width, Some(24));
+        assert_eq!(plan(&still), None);
+    }
 
     #[test]
     fn sizes_read_naturally() {

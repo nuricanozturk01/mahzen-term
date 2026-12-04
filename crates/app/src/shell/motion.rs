@@ -1,5 +1,5 @@
-//! Short, purposeful motion: a fade-in after start and after switching tab or workspace, a thin light sweeping
-//! across the top once at start, overlays that rise a few pixels as they open, and the active tab's accent line growing
+//! Short, purposeful motion: a fade-in after switching tab or workspace, a thin light sweeping across the top once
+//! at start (the content itself is never faded in at start: it would delay the first readable frame), overlays that rise a few pixels as they open, and the active tab's accent line growing
 //! from its middle.
 //!
 //! Rules (CLAUDE.md): 150 to 200 ms, nothing while idle, nothing at all with `appearance.reduced_motion`. An effect
@@ -12,8 +12,7 @@ use mahzenterm_core::workspace::TabId;
 
 /// How long a fade or a rise takes.
 const FADE: Duration = Duration::from_millis(180);
-/// How long the start-up fade lasts, and the sweep of light (a little longer than the fade).
-const START_FADE: Duration = Duration::from_millis(320);
+/// How long the start-up sweep of light takes.
 const START_SWEEP: Duration = Duration::from_millis(650);
 /// How far an overlay rises while it opens (pixels), and how dark a switch fade starts (0..1).
 const RISE_PX: f32 = 12.0;
@@ -108,10 +107,7 @@ impl Motion {
 
     /// How opaque the cover over the content is (0 none, 1 all): it fades away to reveal the new content.
     pub fn veil(&self, now: Instant) -> f32 {
-        let start = progress(self.startup, START_FADE, now).map_or(0.0, |p| 1.0 - ease_out(p));
-        let switch =
-            progress(self.switch, FADE, now).map_or(0.0, |p| SWITCH_VEIL * (1.0 - ease_out(p)));
-        start.max(switch)
+        progress(self.switch, FADE, now).map_or(0.0, |p| SWITCH_VEIL * (1.0 - ease_out(p)))
     }
 
     /// Where the sweep of light is across the width (0 left to 1 right), while it runs.
@@ -190,8 +186,7 @@ mod tests {
         let t0 = Instant::now();
         let mut m = Motion::new(false);
         m.start(t0);
-        assert!(m.veil(t0) > 0.95, "begins fully covered");
-        assert!(m.veil(t0 + ms(400)) == 0.0);
+        assert!(m.veil(t0) == 0.0, "the first frame is readable at once");
         let early = m.sweep(t0 + ms(100)).unwrap();
         let late = m.sweep(t0 + ms(500)).unwrap();
         assert!(early < late && late <= 1.0);

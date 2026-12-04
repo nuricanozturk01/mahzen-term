@@ -1,12 +1,16 @@
 //! Canvas-based terminal grid renderer.
 //!
-//! First-generation renderer: per-row text runs on an Iced canvas, cached until the next snapshot.
+//! First-generation renderer: cell backgrounds and box drawing on an Iced canvas, cached per row until it changes,
+//! and the text in a widget of its own above it. Canvas text carries no clip rectangle (iced 0.14), so the CPU
+//! renderer would draw every row again whenever any part of the window changed.
 //! It is deliberately simple; M1 measures it against the performance budget (PLAN.md section 1)
 //! before a glyph-atlas renderer replaces it.
 
 use crate::glyphs;
+use iced::advanced::text::Renderer as _;
+use iced::advanced::{layout, renderer, widget, Layout, Widget};
 use iced::mouse;
-use iced::widget::canvas::{self, Cache, Frame, Geometry, Path, Stroke, Text};
+use iced::widget::canvas::{self, Cache, Frame, Geometry, Path, Stroke};
 use iced::{
     alignment, font, Color, Element, Font, Length, Pixels, Point, Rectangle, Renderer, Size, Theme,
 };
@@ -159,12 +163,54 @@ struct Row {
     cache: Cache,
     cells: Vec<mahzenterm_term::Cell>,
     cursor: Option<(u16, CursorShapeKind)>,
+    texts: Vec<RowText>,
+}
+
+/// One piece of text of a row, starting at a column.
+#[derive(Debug, Clone, PartialEq)]
+struct RowText {
+    col: u16,
+    content: String,
+    fg: Rgb,
+    bold: bool,
+    italic: bool,
+}
+
+/// The text of one row: its runs, then the character under a block cursor, which stays readable by being drawn
+/// again in the background colour.
+fn row_texts(snap: &Snapshot, row: u16, cursor: Option<(u16, CursorShapeKind)>) -> Vec<RowText> {
+    let mut texts: Vec<RowText> = split_row(snap, row)
+        .0
+        .into_iter()
+        .map(|run| RowText {
+            col: run.col,
+            content: run.text,
+            fg: run.fg,
+            bold: run.bold,
+            italic: run.italic,
+        })
+        .collect();
+    if let Some((col, CursorShapeKind::Block)) = cursor {
+        let under = snap.cell(col, row);
+        if under.ch != ' '
+            && under.ch != '\0'
+            && glyphs::builtin_glyph(under.ch, 1.0, 1.0).is_none()
+        {
+            texts.push(RowText {
+                col,
+                content: under.ch.to_string(),
+                fg: snap.bg,
+                bold: under.flags.bold,
+                italic: false,
+            });
+        }
+    }
+    texts
 }
 
 #[derive(Debug, Default)]
 struct Grid {
     style: Option<Style>,
-    background: Cache,
     rows: Vec<Row>,
     images: Cache,
     placed: Vec<(u64, u16, i32, u16, u16)>,
@@ -175,7 +221,6 @@ impl Grid {
     fn sync(&mut self, snap: &Snapshot, style: Style, focused: bool) -> Vec<u16> {
         if self.style != Some(style) {
             self.style = Some(style);
-            self.background.clear();
             self.images.clear();
             self.rows.clear();
         }
@@ -197,6 +242,7 @@ impl Grid {
                 row.cells.clear();
                 row.cells.extend_from_slice(cells);
                 row.cursor = cursor;
+                row.texts = row_texts(snap, y, cursor);
                 row.cache.clear();
                 changed.push(y);
             }
@@ -283,10 +329,106 @@ impl<'a, Message: 'a> TerminalView<'a, Message> {
     }
 
     pub fn into_element(self) -> Element<'a, Message> {
-        canvas::Canvas::new(self)
+        // The canvas draws first and brings the cache up to date; the text widget then reads it.
+        let text = TextLayer {
+            cache: self.cache,
+            metrics: self.metrics,
+        };
+        let grid = canvas::Canvas::new(self)
+            .width(Length::Fill)
+            .height(Length::Fill);
+        iced::widget::stack![grid, Element::new(text)]
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+    }
+}
+
+/// The text of a pane. Each piece is clipped to its own row, so the renderer skips the rows it does not repaint.
+struct TextLayer<'a> {
+    cache: &'a GridCache,
+    metrics: Metrics,
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for TextLayer<'_> {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut widget::Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::atomic(limits, Length::Fill, Length::Fill)
+    }
+
+    fn draw(
+        &self,
+        _tree: &widget::Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let Some(visible) = bounds.intersection(viewport) else {
+            return;
+        };
+        let m = self.metrics;
+        for (y, row) in (0u16..).zip(&self.cache.0.borrow().rows) {
+            let top = bounds.y + f32::from(y) * m.cell_height;
+            let area = Rectangle::new(
+                Point::new(bounds.x, top),
+                Size::new(bounds.width, m.cell_height),
+            );
+            let Some(clip) = area.intersection(&visible) else {
+                continue;
+            };
+            for text in &row.texts {
+                renderer.fill_text(
+                    iced::advanced::Text {
+                        content: text.content.clone(),
+                        // Wider than any run, so nothing wraps; the clip rectangle below does the cutting.
+                        bounds: Size::new(bounds.width * 2.0, m.cell_height),
+                        size: Pixels(m.glyph_size()),
+                        line_height: iced::widget::text::LineHeight::Absolute(Pixels(
+                            m.cell_height,
+                        )),
+                        font: Font {
+                            weight: if text.bold {
+                                font::Weight::Bold
+                            } else {
+                                font::Weight::Normal
+                            },
+                            style: if text.italic {
+                                font::Style::Italic
+                            } else {
+                                font::Style::Normal
+                            },
+                            ..crate::fonts::MONO
+                        },
+                        align_x: iced::advanced::text::Alignment::Default,
+                        align_y: alignment::Vertical::Top,
+                        // Plain ASCII needs no complex shaping: the basic path is much cheaper per frame, which
+                        // keeps typing responsive on big windows. Everything else (fallback fonts, emoji) shapes
+                        // fully.
+                        shaping: if text.content.is_ascii() {
+                            iced::widget::text::Shaping::Basic
+                        } else {
+                            iced::widget::text::Shaping::Advanced
+                        },
+                        wrapping: iced::widget::text::Wrapping::None,
+                    },
+                    Point::new(bounds.x + f32::from(text.col) * m.cell_width, top),
+                    color(text.fg),
+                    clip,
+                );
+            }
+        }
     }
 }
 
@@ -575,7 +717,7 @@ impl<Message> canvas::Program<Message> for TerminalView<'_, Message> {
 }
 
 impl<Message> TerminalView<'_, Message> {
-    /// Background, one layer per row, then images; unchanged ones come straight from the cache.
+    /// One layer per row, then images (whoever holds the view provides the background); unchanged ones come straight from the cache.
     fn grid_layers(&self, renderer: &Renderer, size: Size) -> Vec<Geometry> {
         let snap = self.snapshot;
         let m = self.metrics;
@@ -592,9 +734,6 @@ impl<Message> TerminalView<'_, Message> {
         };
         grid.sync(snap, style, self.focused);
         let mut layers = Vec::with_capacity(grid.rows.len() + 3);
-        layers.push(grid.background.draw(renderer, size, |frame| {
-            frame.fill_rectangle(Point::ORIGIN, size, color(snap.bg));
-        }));
         for (y, row) in (0u16..).zip(&grid.rows) {
             let area = Rectangle::new(
                 Point::new(0.0, f32::from(y) * m.cell_height),
@@ -640,46 +779,15 @@ impl<Message> TerminalView<'_, Message> {
             }
 
             let (runs, builtin) = split_row(snap, row);
-            for run in runs {
+            for run in runs.iter().filter(|r| r.underline || r.strike) {
                 let x = f32::from(run.col) * m.cell_width;
-                frame.fill_text(Text {
-                    content: run.text.clone(),
-                    position: Point::new(x, y),
-                    color: color(run.fg),
-                    size: Pixels(m.glyph_size()),
-                    line_height: iced::widget::text::LineHeight::Absolute(Pixels(m.cell_height)),
-                    font: Font {
-                        weight: if run.bold {
-                            font::Weight::Bold
-                        } else {
-                            font::Weight::Normal
-                        },
-                        style: if run.italic {
-                            font::Style::Italic
-                        } else {
-                            font::Style::Normal
-                        },
-                        ..crate::fonts::MONO
-                    },
-                    align_y: alignment::Vertical::Top,
-                    // Plain ASCII needs no complex shaping: the basic path is much cheaper per frame, which keeps
-                    // typing responsive on big windows. Everything else (fallback fonts, emoji) shapes fully.
-                    shaping: if run.text.is_ascii() {
-                        iced::widget::text::Shaping::Basic
-                    } else {
-                        iced::widget::text::Shaping::Advanced
-                    },
-                    ..Text::default()
-                });
-                if run.underline || run.strike {
-                    let w = f32::from(run.cells) * m.cell_width;
-                    let ly = if run.strike {
-                        y + (m.cell_height / 2.0).floor()
-                    } else {
-                        y + m.cell_height - 2.0
-                    };
-                    frame.fill_rectangle(Point::new(x, ly), Size::new(w, 1.0), color(run.fg));
-                }
+                let w = f32::from(run.cells) * m.cell_width;
+                let ly = if run.strike {
+                    y + (m.cell_height / 2.0).floor()
+                } else {
+                    y + m.cell_height - 2.0
+                };
+                frame.fill_rectangle(Point::new(x, ly), Size::new(w, 1.0), color(run.fg));
             }
             for (col, ch, fg) in builtin {
                 let ox = f32::from(col) * m.cell_width;
@@ -739,33 +847,6 @@ impl<Message> TerminalView<'_, Message> {
                         Size::new(m.cell_width, m.cell_height),
                         accent,
                     );
-                    // The character under a block cursor stays readable: drawn in the background colour.
-                    let under = snap.cell(cur.col, cur.row);
-                    if under.ch != ' '
-                        && under.ch != '\0'
-                        && glyphs::builtin_glyph(under.ch, 1.0, 1.0).is_none()
-                    {
-                        frame.fill_text(Text {
-                            content: under.ch.to_string(),
-                            position: Point::new(x, y),
-                            color: color(snap.bg),
-                            size: Pixels(m.glyph_size()),
-                            line_height: iced::widget::text::LineHeight::Absolute(Pixels(
-                                m.cell_height,
-                            )),
-                            font: Font {
-                                weight: if under.flags.bold {
-                                    font::Weight::Bold
-                                } else {
-                                    font::Weight::Normal
-                                },
-                                ..crate::fonts::MONO
-                            },
-                            align_y: alignment::Vertical::Top,
-                            shaping: iced::widget::text::Shaping::Advanced,
-                            ..Text::default()
-                        });
-                    }
                 }
                 CursorShapeKind::Underline => {
                     frame.fill_rectangle(
@@ -977,5 +1058,27 @@ mod tests {
         );
         let themed = Style { bg: RED, ..style };
         assert_eq!(grid.sync(&snap, themed, false), [0, 1, 2]);
+    }
+
+    #[test]
+    fn the_character_under_a_block_cursor_is_drawn_again_in_the_background_colour() {
+        let mut screen = snap(plain("ab "));
+        screen.bg = Rgb(1, 2, 3);
+        let bare = row_texts(&screen, 0, None);
+        let blocked = row_texts(&screen, 0, Some((1, CursorShapeKind::Block)));
+        assert_eq!(bare.len() + 1, blocked.len());
+        let under = blocked.last().unwrap();
+        assert_eq!(
+            (under.col, under.content.as_str(), under.fg),
+            (1, "b", Rgb(1, 2, 3))
+        );
+        assert_eq!(
+            row_texts(&screen, 0, Some((1, CursorShapeKind::Beam))),
+            bare
+        );
+        assert_eq!(
+            row_texts(&screen, 0, Some((2, CursorShapeKind::Block))),
+            bare
+        );
     }
 }

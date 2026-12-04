@@ -98,6 +98,8 @@ pub enum WidgetStyle {
     Chip,
     /// Value with a mini gauge (`cpu`, `memory`).
     Bar,
+    /// Value with its recent history as a small graph (`cpu`, `memory`).
+    Graph,
 }
 
 /// Theme token names a widget may use as its colour.

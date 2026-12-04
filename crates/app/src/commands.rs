@@ -214,6 +214,8 @@ pub fn builtin_registry_for(themes: &Themes, mac: bool) -> Registry {
         CommandSpec::new(THEME_PREV, "Previous Theme", "Theme"),
         CommandSpec::new(FONT_LARGER, "Increase Font Size", "View")
             .key("Ctrl+=")
+            // "Ctrl and +" on layouts where + is Shift and =: the key arrives unshifted.
+            .key("Ctrl+Shift+=")
             .key("Ctrl+Shift++"),
         CommandSpec::new(FONT_SMALLER, "Decrease Font Size", "View").key("Ctrl+-"),
         CommandSpec::new(FONT_RESET, "Reset Font Size", "View").key("Ctrl+0"),
@@ -613,5 +615,22 @@ mod tests {
     #[test]
     fn modifier_only_press_is_not_a_chord() {
         assert!(chord_from(&Key::Named(Named::Shift), Modifiers::SHIFT).is_none());
+    }
+
+    #[test]
+    fn ctrl_plus_enlarges_the_font_however_the_layout_reports_it() {
+        use iced::keyboard::{Key, Modifiers};
+        let themes = Themes::builtin();
+        let (keymap, problems) = Keymap::build(&builtin_registry_for(&themes, false), &[]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let shifted = Modifiers::CTRL | Modifiers::SHIFT;
+        for (key, mods) in [("=", Modifiers::CTRL), ("=", shifted), ("+", shifted)] {
+            let chord = chord_from(&Key::Character(key.into()), mods).unwrap();
+            assert_eq!(
+                keymap.resolve(&[chord], &|_| false),
+                Resolution::Matched(id::FONT_LARGER.into()),
+                "{key} {mods:?}"
+            );
+        }
     }
 }

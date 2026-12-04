@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use xtask::{graph, rules};
+use xtask::{graph, perf, rules};
 
 fn workspace_root() -> PathBuf {
     // xtask lives at <root>/xtask, independent of the current directory.
@@ -31,8 +31,14 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("perf") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            perf::main(&args, &workspace_root())
+        }
         _ => {
-            eprintln!("usage: cargo xtask check-deps");
+            eprintln!(
+                "usage: cargo run -p xtask -- check-deps | perf [--term NAME] [--bin PATH] [--runs N] [--only a,b] [--real-display]"
+            );
             ExitCode::FAILURE
         }
     }

@@ -150,6 +150,38 @@ pub fn project_root(dir: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+/// One list entry per location (at most 500), reading each file once.
+pub(super) fn reference_items(root: &Path, locations: &[mahzenterm_lsp::Location]) -> Vec<Item> {
+    let mut by_file: std::collections::HashMap<PathBuf, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut items = Vec::new();
+    for loc in locations.iter().take(500) {
+        let lines = by_file.entry(loc.path.clone()).or_insert_with(|| {
+            std::fs::read_to_string(&loc.path)
+                .map(|t| t.lines().map(str::to_owned).collect())
+                .unwrap_or_default()
+        });
+        let text = lines.get(loc.line).cloned().unwrap_or_default();
+        let col = mahzenterm_lsp::char_col(&text, loc.col) + 1;
+        let shown = loc
+            .path
+            .strip_prefix(root)
+            .unwrap_or(&loc.path)
+            .to_string_lossy()
+            .into_owned();
+        items.push(Item {
+            path: shown,
+            at: Some((loc.line + 1, col)),
+            detail: format!(
+                "{}: {}",
+                loc.line + 1,
+                text.trim().chars().take(100).collect::<String>()
+            ),
+        });
+    }
+    items
+}
+
 impl Shell {
     pub(super) fn open_finder(&mut self, mode: Mode) -> Task<Message> {
         let dir = self
@@ -217,40 +249,26 @@ impl Shell {
         self.finder = Some(f);
     }
 
-    /// The list of places where a symbol is used, with the text of each line.
+    /// The list of places where a symbol is used, with the text of each line. The files are read off the UI thread.
     pub(super) fn open_references_picker(&mut self, locations: &[mahzenterm_lsp::Location]) {
         let root = self
             .project
             .as_ref()
             .map(|p| p.root.clone())
             .unwrap_or_default();
-        let mut by_file: std::collections::HashMap<PathBuf, Vec<String>> =
-            std::collections::HashMap::new();
-        let mut items = Vec::new();
-        for loc in locations.iter().take(500) {
-            let lines = by_file.entry(loc.path.clone()).or_insert_with(|| {
-                std::fs::read_to_string(&loc.path)
-                    .map(|t| t.lines().map(str::to_owned).collect())
-                    .unwrap_or_default()
-            });
-            let text = lines.get(loc.line).cloned().unwrap_or_default();
-            let col = mahzenterm_lsp::char_col(&text, loc.col) + 1;
-            let shown = loc
-                .path
-                .strip_prefix(&root)
-                .unwrap_or(&loc.path)
-                .to_string_lossy()
-                .into_owned();
-            items.push(Item {
-                path: shown,
-                at: Some((loc.line + 1, col)),
-                detail: format!(
-                    "{}: {}",
-                    loc.line + 1,
-                    text.trim().chars().take(100).collect::<String>()
-                ),
-            });
-        }
+        let locations = locations.to_vec();
+        let read = crate::offload::task(
+            move || {
+                let items = reference_items(&root, &locations);
+                (root, items)
+            },
+            |(root, items)| Message::References(root, items),
+        );
+        self.queued.push(read);
+    }
+
+    /// The lines of the references have been read: show them.
+    pub(super) fn show_references(&mut self, root: PathBuf, items: Vec<Item>) {
         self.palette = None;
         let mut f = Finder::new(Mode::References, root);
         f.all = items;

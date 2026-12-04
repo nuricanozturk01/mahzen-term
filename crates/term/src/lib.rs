@@ -2,7 +2,9 @@
 //!
 //! UI-independent: the renderer consumes [`Snapshot`]s and never touches the VT internals.
 
+mod compact;
 pub mod gfx;
+mod governor;
 pub mod keys;
 pub mod mouse;
 pub mod osc133;

@@ -58,6 +58,7 @@ fn run() -> anyhow::Result<()> {
     // main window is opened by `Shell::boot`.
     let mut app = iced::daemon(Shell::boot, Shell::update, Shell::view)
         .title(Shell::title)
+        .style(Shell::style)
         .default_font(mahzenterm_ui_kit::fonts::MONO)
         .subscription(Shell::subscription);
     for face in mahzenterm_ui_kit::fonts::all() {

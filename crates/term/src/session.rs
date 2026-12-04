@@ -1,10 +1,13 @@
 //! A running terminal session: child process on a PTY plus VT emulation state.
 
+use crate::governor::Governor;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
+use crate::compact::{self, Frozen};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::Direction as SearchDirection;
@@ -349,12 +352,24 @@ struct Shared {
     cell_px: Mutex<CellPx>,
     /// Images on screen (Kitty graphics, iTerm2 inline images).
     placements: Mutex<Vec<Placement>>,
+    /// The history while it is packed away (see `compact`). Locked only with the terminal lock held.
+    frozen: Mutex<Option<Frozen>>,
+    /// When the program last wrote something.
+    last_output: Mutex<Instant>,
     pending: AtomicBool,
     exited: AtomicBool,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Shared {
+    /// Unpack the history, if packed, before anything reads or changes it.
+    fn thaw(&self, term: &mut Term<Listener>) {
+        let frozen = self.frozen.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(frozen) = frozen {
+            compact::thaw(term, &frozen);
+        }
+    }
+
     fn record_mark(&self, term: &Term<Listener>, mark: osc133::Mark) {
         let Ok(mut p) = self.prompts.lock() else {
             return;
@@ -641,6 +656,8 @@ impl Session {
             cwd: Mutex::new(None),
             cell_px: Mutex::new(CellPx::default()),
             placements: Mutex::new(Vec::new()),
+            frozen: Mutex::new(None),
+            last_output: Mutex::new(Instant::now()),
             pending: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             wake: Arc::new(wake),
@@ -672,8 +689,48 @@ impl Session {
         })
     }
 
+    /// The terminal with its whole history in place.
     fn term(&self) -> MutexGuard<'_, Term<Listener>> {
+        let mut term = self.term_packed();
+        self.shared.thaw(&mut term);
+        term
+    }
+
+    /// The terminal as it is, history possibly packed: only for what never reads history rows (modes, offsets, the
+    /// screen while it is not scrolled back). Everything else uses [`Session::term`].
+    fn term_packed(&self) -> MutexGuard<'_, Term<Listener>> {
         self.term.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// How long the program has written nothing.
+    pub fn quiet_for(&self) -> Duration {
+        self.shared
+            .last_output
+            .lock()
+            .map_or(Duration::ZERO, |t| t.elapsed())
+    }
+
+    /// A job that packs the history to save memory, for any thread. It does nothing while the user is looking back
+    /// into the history (scrolled, selecting, searching). The history unpacks by itself when needed again.
+    pub fn compaction(&self) -> impl FnOnce() + Send + 'static {
+        let term = self.term.clone();
+        let shared = self.shared.clone();
+        let searching = self.search_lock().is_some();
+        move || {
+            if searching {
+                return;
+            }
+            let mut term = term.lock().unwrap_or_else(|p| p.into_inner());
+            let mut frozen = shared.frozen.lock().unwrap_or_else(|p| p.into_inner());
+            if frozen.is_none() && term.grid().display_offset() == 0 && term.selection.is_none() {
+                *frozen = compact::freeze(&mut term);
+            }
+        }
+    }
+
+    /// Whether the history is packed at the moment.
+    pub fn is_compacted(&self) -> bool {
+        self.shared.frozen.lock().is_ok_and(|f| f.is_some())
     }
 
     /// Switch the colour theme of this session; the next [`Session::snapshot`] uses it.
@@ -697,7 +754,7 @@ impl Session {
 
     /// Encode and send a key press.
     pub fn send_key(&self, key: Key, mods: Mods) {
-        let app = self.term().mode().contains(TermMode::APP_CURSOR);
+        let app = self.term_packed().mode().contains(TermMode::APP_CURSOR);
         if let Some(bytes) = encode_key(key, mods, app) {
             self.scroll_to_bottom();
             self.write(&bytes);
@@ -706,13 +763,13 @@ impl Session {
 
     /// What the running program asked to hear about the mouse (xterm modes 1000, 1002, 1003).
     pub fn mouse_level(&self) -> crate::mouse::MouseLevel {
-        mouse_level_of(*self.term().mode())
+        mouse_level_of(*self.term_packed().mode())
     }
 
     /// Send a pointer event to the program when it asked for it. Returns whether it did.
     pub fn send_mouse(&self, kind: crate::mouse::MouseKind, col: u16, row: u16) -> bool {
         use crate::mouse::{encode_mouse, MouseEncoding};
-        let mode = *self.term().mode();
+        let mode = *self.term_packed().mode();
         let encoding = if mode.contains(TermMode::SGR_MOUSE) {
             MouseEncoding::Sgr
         } else if mode.contains(TermMode::UTF8_MOUSE) {
@@ -732,7 +789,10 @@ impl Session {
     /// Paste text, using bracketed paste when the program asked for it. ESC is stripped.
     pub fn paste(&self, text: &str) {
         let clean: String = text.chars().filter(|&c| c != '\x1b').collect();
-        let bracketed = self.term().mode().contains(TermMode::BRACKETED_PASTE);
+        let bracketed = self
+            .term_packed()
+            .mode()
+            .contains(TermMode::BRACKETED_PASTE);
         self.scroll_to_bottom();
         if bracketed {
             self.write(format!("\x1b[200~{clean}\x1b[201~").as_bytes());
@@ -780,7 +840,7 @@ impl Session {
     }
 
     pub fn scroll_to_bottom(&self) {
-        let mut t = self.term();
+        let mut t = self.term_packed();
         if t.grid().display_offset() != 0 {
             t.scroll_display(Scroll::Bottom);
             drop(t);
@@ -829,8 +889,9 @@ impl Session {
     }
 
     pub fn select_clear(&self) {
-        self.term().selection = None;
-        self.shared.notify();
+        if self.term_packed().selection.take().is_some() {
+            self.shared.notify();
+        }
     }
 
     /// Selected text, if any (trailing blanks per line are trimmed by the VT layer).
@@ -1002,12 +1063,20 @@ impl Session {
         self.shared.exited.load(Ordering::Acquire)
     }
 
+    /// Ask to be woken by the next change without copying the screen (for a pane nobody is looking at).
+    pub fn rearm(&self) {
+        self.shared.pending.store(false, Ordering::Release);
+    }
+
     /// Copy the visible screen. Clears the pending-redraw flag so the next change wakes the UI again.
     pub fn snapshot(&self) -> Snapshot {
         self.shared.pending.store(false, Ordering::Release);
         let palette = self.shared.palette();
         let palette = &palette;
-        let term = self.term();
+        let mut term = self.term_packed();
+        if term.grid().display_offset() != 0 || term.selection.is_some() {
+            self.shared.thaw(&mut term);
+        }
         let cols = term.columns();
         let rows = term.screen_lines();
         let content = term.renderable_content();
@@ -1193,10 +1262,12 @@ fn spawn_reader(
             let mut gfx_scanner = gfx::Scanner::default();
             let mut kitty = Kitty::default();
             let mut buf = vec![0u8; 64 * 1024];
+            let mut governor = Governor::new(Instant::now());
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        let began = Instant::now();
                         let marks = scanner.scan(&buf[..n]);
                         if let Some(report) = scanner.take_cwd() {
                             if let Ok(mut c) = shared.cwd.lock() {
@@ -1217,6 +1288,10 @@ fn spawn_reader(
                         events.sort_by_key(|(end, _)| *end);
                         {
                             let mut t = term.lock().unwrap_or_else(|p| p.into_inner());
+                            shared.thaw(&mut t);
+                            if let Ok(mut at) = shared.last_output.lock() {
+                                *at = Instant::now();
+                            }
                             let mut from = 0;
                             for (end, ev) in events {
                                 // Feed the parser up to the event so the cursor is where the program meant it.
@@ -1249,6 +1324,11 @@ fn spawn_reader(
                             }
                         }
                         shared.notify();
+                        // No lock is held here: the pause stalls only a program that writes without end.
+                        let done = Instant::now();
+                        if let Some(pause) = governor.worked(done - began, done) {
+                            std::thread::sleep(pause);
+                        }
                     }
                 }
             }
@@ -1284,6 +1364,83 @@ mod tests {
 
     fn chars(s: &str) -> Vec<char> {
         s.chars().collect()
+    }
+
+    #[test]
+    fn clearing_a_selection_that_does_not_exist_wakes_nobody() {
+        // It runs on every key press: a wake here draws an unchanged picture and delays the echo by a frame.
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = wakes.clone();
+        let opts = SpawnOptions {
+            command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()]),
+            ..SpawnOptions::default()
+        };
+        let s = Session::spawn(opts, Size::new(20, 5), move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("spawn");
+        let _ = s.snapshot(); // re-arm the wake
+        s.select_clear();
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        s.select_start(1, 0, false);
+        let _ = s.snapshot();
+        let before = wakes.load(Ordering::SeqCst);
+        s.select_clear();
+        assert_eq!(wakes.load(Ordering::SeqCst), before + 1);
+    }
+
+    #[test]
+    fn packed_history_comes_back_exactly_when_it_is_needed() {
+        let s = run(
+            "i=0; while [ $i -lt 300 ]; do printf '\\033[3%dmline %d\\033[0m 漢字 e\\314\\201 end\\n' $((i % 7 + 1)) $i; i=$((i+1)); done; printf '\\033]8;;http://x.org\\007link\\033]8;;\\007\\n'; sleep 1; printf 'later\\n'; sleep 5",
+            Size::new(60, 10),
+        );
+        wait_for(&s, |s| (0..s.rows).any(|y| s.row_text(y).contains("link")));
+        let all = |s: &Session| {
+            s.scroll(10_000);
+            let top = s.snapshot();
+            s.scroll(-150);
+            let middle = s.snapshot();
+            s.scroll_to_bottom();
+            (format!("{:?}", top.cells), format!("{:?}", middle.cells))
+        };
+        let before = all(&s);
+        s.compaction()();
+        assert!(s.is_compacted());
+        let _ = s.snapshot();
+        assert!(
+            s.is_compacted(),
+            "the screen alone does not need the history"
+        );
+        assert_eq!(all(&s), before);
+        assert!(!s.is_compacted());
+
+        // New output after packing: nothing is lost and nothing panics.
+        s.compaction()();
+        wait_for(&s, |s| (0..s.rows).any(|y| s.row_text(y).contains("later")));
+        assert!(!s.is_compacted());
+        assert_eq!(s.search("line 7", false).1, 11);
+    }
+
+    #[test]
+    fn history_is_not_packed_while_the_user_looks_at_it_and_survives_a_resize() {
+        let s = run(
+            "i=0; while [ $i -lt 100 ]; do echo row $i; i=$((i+1)); done; sleep 5",
+            Size::new(40, 10),
+        );
+        wait_for(&s, |s| {
+            (0..s.rows).any(|y| s.row_text(y).contains("row 99"))
+        });
+        s.scroll(5);
+        s.compaction()();
+        assert!(!s.is_compacted());
+        s.scroll_to_bottom();
+        s.compaction()();
+        assert!(s.is_compacted());
+        s.resize(Size::new(20, 6));
+        s.scroll(10_000);
+        let top = s.snapshot();
+        assert!((0..top.rows).any(|y| top.row_text(y).contains("row 0")));
     }
 
     #[test]

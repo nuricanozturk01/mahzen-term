@@ -1856,6 +1856,17 @@ mod tests {
             1,
             serde_json::json!([{"uri": lsp::path_to_uri(&path), "range": at(0, 3)}, {"uri": lsp::path_to_uri(&path), "range": at(1, 13)}]),
         );
+        // The files are read off the UI thread; do here what that task does.
+        assert!(s.finder.is_none() && s.queued.len() == 1);
+        let place = |line, col| mahzenterm_lsp::Location {
+            path: path.clone(),
+            line,
+            col,
+        };
+        let places = [place(0, 3), place(1, 13)];
+        let root = d.path().to_path_buf();
+        let items = super::super::finder::reference_items(&root, &places);
+        let _ = s.update(Message::References(root, items));
         let f = s.finder.as_ref().unwrap();
         assert_eq!(f.mode, super::super::finder::Mode::References);
         assert_eq!(f.items.len(), 2);

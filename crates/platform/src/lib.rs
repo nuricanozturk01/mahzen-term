@@ -411,6 +411,20 @@ pub fn ensure_private_dir(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Give memory that was freed back to the system. glibc keeps freed small blocks for reuse, so without this a large
+/// release (packed scrollback) does not lower the process's footprint. Does nothing elsewhere. Takes a moment: not for
+/// the UI thread.
+#[allow(unsafe_code)]
+pub fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `malloc_trim` takes no pointers, is thread-safe and only releases memory the allocator holds free.
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
+}
+
 /// Ask the system to kill a child process when this one dies, whatever the way (even `kill -9`). Linux only; elsewhere
 /// it does nothing and the child is stopped by its owner's normal shutdown.
 #[allow(unsafe_code)]

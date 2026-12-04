@@ -12,3 +12,5 @@ workspace = true
 [dependencies]
 anyhow = "1"
 cargo_metadata = "0.19"
+# X11 client for `perf` (screen probing and synthetic keys). Dev tool only: never part of a shipped binary.
+x11rb = { version = "0.13", features = ["xtest"] }

@@ -51,6 +51,7 @@ mod kube_panel;
 mod latency;
 mod lsp;
 mod motion;
+mod pacing;
 mod profiles;
 mod project_panel;
 mod sessions_card;
@@ -148,16 +149,24 @@ struct PaneRuntime {
     cwd_checked: Instant,
     /// A directory check was skipped by the throttle; a one-shot timer finishes it (no timer while idle).
     cwd_dirty: bool,
-    /// When the picture was last rebuilt from the session, and whether a rebuild is already queued: output that
-    /// floods in (a `yes`, a build log) is drawn at most about 60 times a second, not once per chunk.
-    last_refresh: Instant,
+    /// When the next rebuild of the picture is due, and whether one is already queued: output that floods in
+    /// (a `yes`, a build log) is drawn at a limited rate, not once per chunk.
+    pacer: pacing::Pacer,
+    /// Output arrived while nobody could see the pane: the picture is rebuilt when it is shown again.
+    stale: bool,
+    seen_hidden: Option<Instant>,
+    /// A look at whether the pane has gone quiet is already on its way.
+    compact_queued: bool,
     refresh_queued: bool,
     key: PaneKey,
     wake: mpsc::UnboundedSender<PaneKey>,
 }
 
-/// Shortest time between two rebuilds of a pane's picture (about 60 per second).
-const MIN_REFRESH_GAP: Duration = Duration::from_millis(16);
+/// How long a pane's program must have been silent before its history is packed.
+const COMPACT_AFTER: Duration = Duration::from_secs(3);
+
+/// How often output in a hidden pane is looked at (its title may have changed).
+const HIDDEN_GAP: Duration = Duration::from_millis(250);
 
 /// How often the working directory is re-read from the OS (cheap, but not worth doing per output chunk).
 const CWD_POLL: Duration = Duration::from_millis(500);
@@ -240,7 +249,10 @@ impl PaneRuntime {
             cwd_label: None,
             cwd_checked: Instant::now() - CWD_POLL,
             cwd_dirty: false,
-            last_refresh: Instant::now() - MIN_REFRESH_GAP,
+            pacer: pacing::Pacer::default(),
+            stale: false,
+            seen_hidden: None,
+            compact_queued: false,
             refresh_queued: false,
             key,
             wake,
@@ -271,7 +283,19 @@ impl PaneRuntime {
         }
     }
 
+    /// Take note of output in a pane nobody sees: keep its title current and ask to be woken again, without
+    /// copying the screen.
+    fn note_hidden_output(&mut self, now: Instant) {
+        self.stale = true;
+        self.seen_hidden = Some(now);
+        if let Term::Running { session, .. } = &self.term {
+            session.rearm();
+            self.title = session.title().unwrap_or_default();
+        }
+    }
+
     fn refresh(&mut self) {
+        self.stale = false;
         if let Term::Running { session, snapshot } = &mut self.term {
             **snapshot = session.snapshot();
             self.title = session.title().unwrap_or_default();
@@ -498,6 +522,10 @@ pub struct Shell {
     /// A program's pending clipboard write, waiting for the user's answer.
     clip_prompt: Option<(PaneKey, String)>,
     stats: Stats,
+    /// Background work started by handlers that return nothing; run after the message.
+    queued: Vec<Task<Message>>,
+    /// Recent CPU and memory percentages, oldest first (the `graph` widget style).
+    history: bars::History,
     /// Latest output line of each command widget.
     outputs: HashMap<String, String>,
     feeder: feed::Feeder,
@@ -686,6 +714,10 @@ pub enum Message {
     DockerDone(Result<String, String>),
     DockerClose,
     FinderIndex(PathBuf, Vec<String>),
+    /// See whether a pane has gone quiet and its history can be packed.
+    Compact(PaneKey),
+    /// The lines of "find references" have been read.
+    References(PathBuf, Vec<finder::Item>),
     FinderHits(
         u64,
         Option<Result<Vec<mahzenterm_project_search::Hit>, String>>,
@@ -1109,6 +1141,8 @@ impl Shell {
             osc52: config.terminal.osc52,
             clip_prompt: None,
             stats: Stats::default(),
+            queued: Vec::new(),
+            history: bars::History::default(),
             outputs: HashMap::new(),
             feeder: feed::Feeder::spawn(feed_tx),
             feed_rx: Arc::new(Mutex::new(Some(feed_rx))),
@@ -1182,6 +1216,11 @@ impl Shell {
         self.runtimes.get(&self.focused_key())
     }
 
+    fn focused_runtime_mut(&mut self) -> Option<&mut PaneRuntime> {
+        let key = self.focused_key();
+        self.runtimes.get_mut(&key)
+    }
+
     /// Working directory of the focused pane's shell, so new panes open "here".
     fn focused_cwd(&self) -> Option<PathBuf> {
         let session = self.focused_runtime()?.session()?;
@@ -1244,6 +1283,73 @@ impl Shell {
             }
         }
         self.sync_workspace_windows();
+    }
+
+    /// Whether some window may be showing this pane. Errs on the side of "yes" for workspace windows.
+    fn pane_visible(&self, key: PaneKey) -> bool {
+        if self.detached.values().any(|k| *k == key) {
+            return true;
+        }
+        let tab = self.window.active_tab();
+        if tab.id == key.0 {
+            return tab.zoomed.is_none_or(|zoomed| zoomed == key.1);
+        }
+        !self.ws_windows.is_empty() && self.workspaces.parked_windows().any(|w| w.active == key.0)
+    }
+
+    /// Look at the pane again after `wait` (one look at a time: nothing runs once it has been packed).
+    fn queue_compact(&mut self, key: PaneKey, wait: Duration) {
+        let Some(rt) = self.runtimes.get_mut(&key).filter(|rt| !rt.compact_queued) else {
+            return;
+        };
+        rt.compact_queued = true;
+        self.queued
+            .push(Task::perform(crate::offload::sleep(wait), move |()| {
+                Message::Compact(key)
+            }));
+    }
+
+    /// Pack the pane's history off the UI thread, or wait more if its program still writes.
+    fn compact_if_quiet(&mut self, key: PaneKey) -> Task<Message> {
+        let key = self.wake_alias.get(&key).copied().unwrap_or(key);
+        let Some(rt) = self.runtimes.get_mut(&key) else {
+            return Task::none();
+        };
+        rt.compact_queued = false;
+        let Some(session) = rt.session() else {
+            return Task::none();
+        };
+        let quiet = session.quiet_for();
+        if let Some(left) = COMPACT_AFTER
+            .checked_sub(quiet)
+            .filter(|left| !left.is_zero())
+        {
+            self.queue_compact(key, left);
+            return Task::none();
+        }
+        let pack = session.compaction();
+        crate::offload::task(
+            move || {
+                pack();
+                mahzenterm_platform::release_free_memory();
+            },
+            |()| Message::Noop,
+        )
+    }
+
+    /// Rebuild the pictures of panes that got output while hidden and are visible now.
+    fn refresh_revealed(&mut self) {
+        let revealed: Vec<PaneKey> = self
+            .runtimes
+            .iter()
+            .filter(|(key, rt)| rt.stale && self.pane_visible(**key))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in revealed {
+            if let Some(rt) = self.runtimes.get_mut(&key) {
+                rt.refresh();
+            }
+        }
     }
 
     fn flag(&self, name: &str) -> bool {
@@ -1894,6 +2000,7 @@ impl Shell {
         if entered {
             self.leave_workspace_window();
         }
+        self.refresh_revealed();
         self.motion.observe(
             Instant::now(),
             self.window.active,
@@ -1909,7 +2016,8 @@ impl Shell {
             .clip_out
             .take()
             .map_or_else(Task::none, clipboard::write);
-        let task = Task::batch([task, editor_task, widget_task, lsp_task, clip_task]);
+        let queued = Task::batch(std::mem::take(&mut self.queued));
+        let task = Task::batch([task, editor_task, widget_task, lsp_task, clip_task, queued]);
         self.sync_usage_worker();
         self.sync_sessions_worker();
         self.sync_watch();
@@ -2034,9 +2142,18 @@ impl Shell {
                     }
                     return self.close_pane(key);
                 }
+                self.queue_compact(key, COMPACT_AFTER);
+                let visible = self.pane_visible(key);
                 if let Some(rt) = self.runtimes.get_mut(&key) {
                     // Too soon after the last rebuild: queue one for later and let more output pile up meanwhile.
-                    let wait = MIN_REFRESH_GAP.saturating_sub(rt.last_refresh.elapsed());
+                    let now = Instant::now();
+                    let wait = if visible {
+                        rt.pacer.wait(now)
+                    } else {
+                        rt.seen_hidden.map_or(Duration::ZERO, |seen| {
+                            HIDDEN_GAP.saturating_sub(now.saturating_duration_since(seen))
+                        })
+                    };
                     if !wait.is_zero() {
                         if rt.refresh_queued {
                             return Task::none();
@@ -2047,9 +2164,16 @@ impl Shell {
                         });
                     }
                     rt.refresh_queued = false;
-                    rt.last_refresh = Instant::now();
+                    if !visible {
+                        rt.note_hidden_output(now);
+                        if let Some(text) = rt.session().and_then(Session::take_clipboard_request) {
+                            return self.clipboard_request(key, text);
+                        }
+                        return Task::none();
+                    }
+                    rt.pacer.drawn(now);
                     if let Some(l) = self.latency.as_mut() {
-                        l.output_ready(rt.last_refresh);
+                        l.output_ready(now);
                     }
                     let before = rt.cwd_label.clone();
                     rt.refresh();
@@ -2097,6 +2221,8 @@ impl Shell {
             Message::DockerClose => self.docker_panel = None,
             Message::FinderIndex(root, idx) => return self.on_finder_index(&root, idx),
             Message::FinderHits(g, r) => self.on_finder_hits(g, r),
+            Message::References(root, items) => self.show_references(root, items),
+            Message::Compact(key) => return self.compact_if_quiet(key),
             Message::FinderRow(i) => return self.finder_open(Some(i), false),
             Message::FinderClose => self.finder = None,
             Message::WidgetData(w, card) => return self.on_widget_data(w, *card),
@@ -2226,7 +2352,10 @@ impl Shell {
             Message::ConfigChanged((config, problem)) => self.apply_config(&config, problem),
             Message::SashHover(h) => self.hover = h,
             Message::Feed(Feed::Redraw) => {}
-            Message::Feed(Feed::Stats(s)) => self.stats = s,
+            Message::Feed(Feed::Stats(s)) => {
+                self.history.push(s.cpu, s.mem_percent());
+                self.stats = s;
+            }
             Message::Feed(Feed::Usage(u)) => self.set_usage_snapshot(u),
             Message::Feed(Feed::Sessions(v)) => self.set_sessions(v),
             Message::Feed(Feed::DirsChanged) => {
@@ -2506,12 +2635,39 @@ impl Shell {
             if let Some(session) = self.focused_runtime().and_then(PaneRuntime::session) {
                 session.select_clear();
                 session.send_key(k, m);
+                let echo = self.note_key();
                 if let Some(l) = self.latency.as_mut() {
                     l.key_sent(std::time::Instant::now());
                 }
+                return echo;
             }
         }
         Task::none()
+    }
+
+    /// Tell the focused pane a key went to it. While its output is being paced, a rebuild is already queued and
+    /// the echo raises no wake of its own, so look again shortly.
+    fn note_key(&mut self) -> Task<Message> {
+        let Some(rt) = self.focused_runtime_mut() else {
+            return Task::none();
+        };
+        rt.pacer.key(Instant::now());
+        if !rt.refresh_queued {
+            return Task::none();
+        }
+        let key = rt.key;
+        Task::perform(crate::offload::sleep(pacing::ECHO_LOOK), move |()| {
+            Message::Wake(key)
+        })
+    }
+
+    /// Every window is cleared with the theme's background, so nothing needs to paint it again: a full-window fill
+    /// costs milliseconds on every frame with the CPU renderer, even when one line changed.
+    pub fn style(&self, _theme: &iced::Theme) -> iced::theme::Style {
+        iced::theme::Style {
+            background_color: self.tokens.bg,
+            text_color: self.tokens.text,
+        }
     }
 
     /// What a window shows: the workspace in the main window, a surface in the others.
@@ -2685,8 +2841,7 @@ impl Shell {
         }
         let content = container(stack(layers).width(Length::Fill).height(Length::Fill))
             .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_| container::background(t.bg));
+            .height(Length::Fill);
         let middle: Element<'_, Message> = match self.dock_view() {
             Some(dock) => row![dock, content].into(),
             None => content.into(),
@@ -2884,8 +3039,13 @@ impl Shell {
         };
         let framed = container(inner)
             .width(Length::Fixed(p.outer.width))
-            .height(Length::Fixed(p.outer.height))
-            .style(move |_| container::background(bg));
+            .height(Length::Fixed(p.outer.height));
+        // Painted only when the program changed the background: the window is cleared with the theme's already.
+        let framed = if bg == t.bg {
+            framed
+        } else {
+            framed.style(move |_| container::background(bg))
+        };
         mouse_area(framed).on_press(Message::FocusPane(key)).into()
     }
 
@@ -4055,6 +4215,45 @@ pub(super) mod tests {
         if !rt.title.is_empty() {
             assert!(!rt.cwd_dirty);
         }
+    }
+
+    /// The text of the picture a pane would draw.
+    #[cfg(test)]
+    fn picture(s: &Shell, key: PaneKey) -> String {
+        let Some(Term::Running { snapshot, .. }) = s.runtimes.get(&key).map(|rt| &rt.term) else {
+            return String::new();
+        };
+        (0..snapshot.rows)
+            .flat_map(|y| (0..snapshot.cols).map(move |x| (x, y)))
+            .map(|(x, y)| snapshot.cell(x, y).ch)
+            .collect()
+    }
+
+    #[test]
+    fn a_hidden_tab_is_not_redrawn_until_it_is_shown_again() {
+        let mut s = shell();
+        let hidden = s.focused_key();
+        let _ = s.run_command(commands::id::TAB_NEW);
+        s.sync();
+        let session = s.runtimes[&hidden].session().expect("shell runs");
+        // Whatever the shell is (sh, cmd, PowerShell), the typed line is echoed to the screen.
+        session.write(b"echo zzmarker\r");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let shown = |s: &Session| {
+            let snap = s.snapshot();
+            let text: String = (0..snap.rows)
+                .flat_map(|y| (0..snap.cols).map(move |x| (x, y)))
+                .map(|(x, y)| snap.cell(x, y).ch)
+                .collect();
+            text.contains("zzmarker")
+        };
+        while !shown(session) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = s.update(Message::Wake(hidden));
+        assert!(!picture(&s, hidden).contains("zzmarker"));
+        let _ = s.update(Message::SelectTab(hidden.0));
+        assert!(picture(&s, hidden).contains("zzmarker"));
     }
 
     #[test]
