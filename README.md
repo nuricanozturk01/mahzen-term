@@ -121,7 +121,7 @@ Ready-made packages are on the [releases page](https://github.com/nuricanozturk0
 `.dmg` (macOS, Apple silicon) and `-setup.exe` (Windows, installs for the current user and can
 add `tf` to your PATH).
 
-Or build with cargo, from [crates.io](https://crates.io/crates/mahzenterm):
+Or build with cargo, from [crates.io](https://crates.io/users/nuricanozturk01):
 
 ```sh
 cargo install mahzenterm mahzenterm-tf
