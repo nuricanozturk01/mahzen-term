@@ -42,8 +42,7 @@ impl Shell {
         let (id, open) = window::open(window::Settings {
             size: Size::new(900.0, 560.0),
             min_size: Some(Size::new(240.0, 120.0)),
-            icon: crate::app_icon(),
-            ..window::Settings::default()
+            ..crate::window_defaults()
         });
         self.detached.insert(id, key);
         self.state_dirty = true;

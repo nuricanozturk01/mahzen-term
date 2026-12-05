@@ -3,6 +3,7 @@
 pub mod fonts;
 pub mod glyphs;
 pub mod infocard;
+pub mod listpanel;
 pub mod terminal_view;
 pub mod theme;
 pub mod themes;

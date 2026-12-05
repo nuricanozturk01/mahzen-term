@@ -18,15 +18,31 @@ pub enum Widget {
     Kube,
     Docker,
     Git,
+    Ports,
+    Jobs,
+    Tasks,
+    Errors,
+    History,
+    Health,
+    Ci,
+    Clip,
     /// A WebAssembly plugin the user allowed (slot = position in `[modules.plugins] allow`).
     Plugin(u8),
 }
 
 impl Widget {
-    pub const ALL: [Widget; 3 + mahzenterm_plugins::MAX_PLUGINS] = [
+    pub const ALL: [Widget; 11 + mahzenterm_plugins::MAX_PLUGINS] = [
         Widget::Kube,
         Widget::Docker,
         Widget::Git,
+        Widget::Ports,
+        Widget::Jobs,
+        Widget::Tasks,
+        Widget::Errors,
+        Widget::History,
+        Widget::Health,
+        Widget::Ci,
+        Widget::Clip,
         Widget::Plugin(0),
         Widget::Plugin(1),
         Widget::Plugin(2),
@@ -39,6 +55,14 @@ impl Widget {
             Self::Kube => "kube",
             Self::Docker => "docker",
             Self::Git => "git",
+            Self::Ports => "ports",
+            Self::Jobs => "jobs",
+            Self::Tasks => "tasks",
+            Self::Errors => "errors",
+            Self::History => "history",
+            Self::Health => "health",
+            Self::Ci => "ci",
+            Self::Clip => "clip",
             Self::Plugin(0) => "plugin0",
             Self::Plugin(1) => "plugin1",
             Self::Plugin(2) => "plugin2",
@@ -51,6 +75,14 @@ impl Widget {
             Self::Kube => "Kubernetes",
             Self::Docker => "Docker",
             Self::Git => "Git",
+            Self::Ports => "Ports",
+            Self::Jobs => "Jobs",
+            Self::Tasks => "Tasks",
+            Self::Errors => "Errors",
+            Self::History => "History",
+            Self::Health => "Health",
+            Self::Ci => "CI",
+            Self::Clip => "Clipboard",
             Self::Plugin(_) => "Plugin",
         }
     }
@@ -61,6 +93,14 @@ impl Widget {
             Self::Kube => mahzenterm_kubernetes::id::CARD,
             Self::Docker => mahzenterm_docker::id::TOGGLE,
             Self::Git => mahzenterm_git::id::TOGGLE,
+            Self::Ports => mahzenterm_ports::id::TOGGLE,
+            Self::Jobs => mahzenterm_jobs::id::TOGGLE,
+            Self::Tasks => mahzenterm_tasks::id::TOGGLE,
+            Self::Errors => mahzenterm_errors::id::TOGGLE,
+            Self::History => mahzenterm_history::id::TOGGLE,
+            Self::Health => mahzenterm_health::id::TOGGLE,
+            Self::Ci => mahzenterm_ci::id::TOGGLE,
+            Self::Clip => mahzenterm_cliptools::id::TOGGLE,
             Self::Plugin(0) => "plugins.show.0",
             Self::Plugin(1) => "plugins.show.1",
             Self::Plugin(2) => "plugins.show.2",
@@ -82,6 +122,13 @@ impl Shell {
         match w {
             Widget::Kube => Duration::from_secs(10),
             Widget::Docker | Widget::Git => Duration::from_secs(4),
+            Widget::Ports => Duration::from_secs(3),
+            Widget::Jobs => Duration::from_secs(2),
+            Widget::Tasks | Widget::Errors | Widget::Clip => Duration::from_secs(3),
+            Widget::History => Duration::from_secs(20),
+            Widget::Health => Duration::from_secs(15),
+            // GitHub allows 60 anonymous requests an hour.
+            Widget::Ci => Duration::from_secs(60),
             Widget::Plugin(i) => self
                 .plugins
                 .get(usize::from(i))
@@ -235,6 +282,11 @@ impl Shell {
                 continue;
             }
             self.widget_loading.insert(w);
+            // Jobs keep a history in the shell, so their raw list comes back rather than a finished card.
+            if let Some(task) = self.widget_query(w) {
+                tasks.push(task);
+                continue;
+            }
             let job = self.widget_job(w);
             tasks.push(crate::offload::task(job, move |card| {
                 Message::WidgetData(w, Box::new(card))
@@ -246,6 +298,15 @@ impl Shell {
     /// The blocking query for a widget, with everything it needs copied out of the shell.
     fn widget_job(&self, w: Widget) -> Box<dyn FnOnce() -> InfoCard + Send> {
         match w {
+            Widget::Ports => Box::new(|| mahzenterm_ports::card(&super::tools_panel::servers())),
+            // Never asked for here: see `widget_query`.
+            Widget::Jobs
+            | Widget::Tasks
+            | Widget::Errors
+            | Widget::History
+            | Widget::Health
+            | Widget::Ci
+            | Widget::Clip => Box::new(InfoCard::default),
             Widget::Docker => {
                 let program = self.docker_program.clone();
                 Box::new(move || mahzenterm_docker::card(&mahzenterm_docker::fetch(&program)))

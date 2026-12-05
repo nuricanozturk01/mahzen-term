@@ -18,6 +18,14 @@ fn modules() -> Vec<Box<dyn mahzenterm_core::module::Module>> {
         Box::new(mahzenterm_config_switcher::ConfigSwitcherModule),
         Box::new(mahzenterm_kubernetes::KubernetesModule),
         Box::new(mahzenterm_docker::DockerModule),
+        Box::new(mahzenterm_ports::PortsModule),
+        Box::new(mahzenterm_jobs::JobsModule),
+        Box::new(mahzenterm_tasks::TasksModule),
+        Box::new(mahzenterm_errors::ErrorsModule),
+        Box::new(mahzenterm_history::HistoryModule),
+        Box::new(mahzenterm_health::HealthModule),
+        Box::new(mahzenterm_ci::CIModule),
+        Box::new(mahzenterm_cliptools::ClipboardModule),
         Box::new(mahzenterm_lsp::LspModule),
         Box::new(mahzenterm_plugins::PluginsModule),
         Box::new(mahzenterm_project_search::ProjectSearchModule),
@@ -444,6 +452,8 @@ mod tests {
                 + 9
                 + 1
                 + 18
+                + 4
+                + 12
                 + themes.all().len()
         );
         let (_, issues) = Keymap::build(&r, &[]);

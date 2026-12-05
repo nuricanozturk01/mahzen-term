@@ -1,0 +1,21 @@
+[package]
+name = "mahzenterm-health"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = ["repsy"]
+description = "MahzenTerm module: is the service up, and how fast"
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mahzenterm-core = { path = "../../crates/core", version = "2.2.0", registry = "repsy" }
+iced = { workspace = true }
+mahzenterm-ui-kit = { path = "../../crates/ui-kit", version = "2.2.0", registry = "repsy" }
+serde = { version = "1", features = ["derive"] }

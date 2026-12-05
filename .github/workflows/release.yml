@@ -1,7 +1,7 @@
 name: Release
 
 # Builds MahzenTerm (`mahzenterm`) and its helper `tf` for Linux x86_64, macOS arm64 and Windows x86_64.
-# - Push a tag like `v2.0.0`: builds everything and publishes a GitHub release with the .exe (+ conpty.dll, OpenConsole.exe), .dmg, .deb and SHA256SUMS.
+# - Push a tag like `v2.0.0`: builds everything and publishes a GitHub release with the Windows setup .exe, .dmg, .deb and SHA256SUMS.
 # - "Run workflow" (manual): builds everything and keeps the packages as workflow artifacts, no release.
 
 on:
@@ -131,15 +131,15 @@ jobs:
           cd dist
           shasum -a 256 "MahzenTerm-${v}-aarch64.dmg" > "MahzenTerm-${v}-aarch64.dmg.sha256"
 
-      - name: Package (Windows .exe)
+      - name: Package (Windows installer)
         if: matrix.archive == 'exe'
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $v = "${{ steps.ver.outputs.version }}"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $out = "mahzenterm-$v-x86_64.exe"
-          Copy-Item "target/${{ matrix.target }}/release/mahzenterm.exe" "dist/$out"
-          # Microsoft's current ConPTY (MIT). Must sit next to the .exe: the one inside Windows may drop the picture
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/mahzenterm.exe", "target/${{ matrix.target }}/release/tf.exe" stage/
+          # Microsoft's current ConPTY (MIT). Must sit next to mahzenterm.exe: the one inside Windows may drop the picture
           # sequences that `tf web` and the viewers draw with.
           $conptyVersion = "1.24.261001001"
           $conptySha256 = "4d6aaddc1d2385c9f5897df28f33879f699f8f2783315d5204cf3d8c3616ac5f"
@@ -147,12 +147,34 @@ jobs:
           Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$package/$conptyVersion/$package.$conptyVersion.nupkg" -OutFile conpty.zip
           if ((Get-FileHash conpty.zip -Algorithm SHA256).Hash.ToLower() -ne $conptySha256) { throw "ConPTY package: wrong SHA-256" }
           Expand-Archive conpty.zip -DestinationPath conpty
-          Copy-Item "conpty/runtimes/win-x64/native/conpty.dll", "conpty/build/native/runtimes/x64/OpenConsole.exe" dist/
-          # One checksum file per release file.
-          foreach ($f in @($out, "conpty.dll", "OpenConsole.exe")) {
-            $hash = (Get-FileHash "dist/$f" -Algorithm SHA256).Hash.ToLower()
-            "$hash  $f" | Out-File -FilePath "dist/$f.sha256" -Encoding ascii
+          Copy-Item "conpty/runtimes/win-x64/native/conpty.dll", "conpty/build/native/runtimes/x64/OpenConsole.exe" stage/
+          # One installer holds everything; Inno Setup comes with the runner image.
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$v" "/DStageDir=$PWD\stage" "/DOutDir=$PWD\dist" assets\windows\mahzenterm.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          $out = "mahzenterm-$v-x86_64-setup.exe"
+          $hash = (Get-FileHash "dist/$out" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $out" | Out-File -FilePath "dist/$out.sha256" -Encoding ascii
+
+      - name: Smoke test (the installer installs every file)
+        if: matrix.archive == 'exe'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = (Get-Item dist/*-setup.exe).FullName
+          $target = "$env:RUNNER_TEMP\mahzenterm-smoke"
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$target" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installer exit code $($p.ExitCode)" }
+          foreach ($f in "mahzenterm.exe", "tf.exe", "conpty.dll", "OpenConsole.exe") {
+            if (-not (Test-Path "$target\$f")) { throw "$f was not installed" }
           }
+          & "$target\tf.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "installed tf.exe does not start" }
+          $path = [Environment]::GetEnvironmentVariable("Path", "User") -split ";"
+          if ($path -notcontains $target) { throw "the install folder is not on PATH" }
+          $p = Start-Process "$target\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "uninstaller exit code $($p.ExitCode)" }
+          $path = [Environment]::GetEnvironmentVariable("Path", "User") -split ";"
+          if ($path -contains $target) { throw "uninstall left the folder on PATH" }
 
       - name: Smoke test (the binaries start)
         shell: bash
@@ -169,7 +191,6 @@ jobs:
             dist/*.deb
             dist/*.dmg
             dist/*.exe
-            dist/*.dll
             dist/*.sha256
           if-no-files-found: error
           retention-days: 14
@@ -199,6 +220,5 @@ jobs:
             artifacts/*.deb
             artifacts/*.dmg
             artifacts/*.exe
-            artifacts/*.dll
             artifacts/SHA256SUMS
           generate_release_notes: true

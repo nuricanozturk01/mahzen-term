@@ -12,6 +12,9 @@ Optional tools, each feature tells you what is missing:
 | Video and audio (`tf play`) | ffmpeg | `apt install ffmpeg` | `brew install ffmpeg` |
 | PDF (`tf pdf`) | poppler | `apt install poppler-utils` | `brew install poppler` |
 | RAR archives | 7-Zip or unrar | `apt install 7zip` | `brew install sevenzip` |
+| CI widget on private repositories, failed logs | GitHub CLI (`gh auth login`) | package manager | `brew install gh` |
+| Health and CI widgets | curl | package manager | built in |
+| Finish and CI notifications | notify-send | `apt install libnotify-bin` | built in |
 | Language servers | the server of your language | installed from the app (see below) | same |
 
 ## Updating when a new version is out
@@ -61,14 +64,14 @@ Custom Shortcuts → +*: name `MahzenTerm`, command `mahzenterm`, shortcut `Ctrl
 **KDE:** *System Settings → Applications → Default Applications → Terminal emulator → Other…* `mahzenterm`; and a shortcut under *Keyboard → Shortcuts*.
 **XFCE:** *Settings → Preferred Applications → Utilities → Terminal Emulator → Other…*.
 
-**Windows:** Windows Terminal's *default terminal application* list only offers programs registered with Windows. Make a shortcut to
-`mahzenterm.exe`, open its *Properties*, set *Shortcut key* to `Ctrl+Alt+T`.
+**Windows:** Windows Terminal's *default terminal application* list only offers programs registered with Windows. Open the
+properties of the MahzenTerm Start menu shortcut (or one to `mahzenterm.exe`), set *Shortcut key* to `Ctrl+Alt+T`.
 **macOS:** there is no system-wide default terminal setting. Run `mahzenterm` from any shell, or bind it to a key with Shortcuts or Raycast.
 
 Good to know: the first terminal starts in the folder the program was launched from (Nemo's *Open in Terminal* gives it that folder),
 and `mahzenterm FOLDER` opens it as a project. Launchers that run a command through the terminal (`terminal -e command`) are not supported yet.
 Add the app to the menu with a `~/.local/share/applications/mahzenterm.desktop` file (`Exec=/usr/local/bin/mahzenterm %F`, `Icon=` the
-`images/icon.png` from this repository); release archives already contain one.
+`images/icon.png` from this repository); the `.deb` package already installs one.
 
 ## Opening files
 
@@ -123,6 +126,45 @@ brew = "brew install gleam"
 | `tf play FILE-OR-LINK` | `Space` pause, `←` `→` seek 10 s, `f` full screen, `q` quit |
 | `tf web [ADDRESS]` / `tf browse [ADDRESS]` | Chrome browser / text browser |
 | `tf hex`, `tf log`, `tf lint`, `tf sql`, `tf parquet` | Binary files, logs, TOML/JSON/YAML syntax, SQLite, Parquet |
+
+## Widgets
+
+Show a card with *Widgets: ...* in the palette (`Ctrl+Shift+P`). Settings go in `config.toml`:
+
+```toml
+[modules.health]
+urls = ["http://localhost:8080/actuator/health", "https://example.com"]
+
+[modules.jobs]
+notify_after = 30   # seconds a command must take to be announced; 0 turns it off
+```
+
+- **CI** needs a GitHub `origin`. With the `gh` program (signed in) it also reads private repositories and failed logs;
+  without it only public repositories answer (60 requests an hour).
+- **Health** uses `curl`. **Clipboard** and **Errors** work entirely on your machine.
+- **History** reads your shell's history file. Commands that look like they hold a password or token are skipped, and
+  a command that starts with a space is not recorded.
+- Finish notifications need `notify-send` (Linux) or `osascript` (macOS); there are none on Windows yet. Without shell
+  integration they work on Linux only.
+
+### Shell integration
+
+For History to know folder, exit status and duration, the shell has to mark its prompts. Add to `~/.zshrc`:
+
+```sh
+preexec() { print -n '\e]133;C\a' }
+precmd() { print -n "\e]133;D;$?\a\e]133;A\a" }
+PS1="$PS1%{$(print -n '\e]133;B\a')%}"
+```
+
+or to `~/.bashrc`:
+
+```sh
+PS0='\e]133;C\a'
+PS1='\[\e]133;D;$?\a\e]133;A\a\]'"$PS1"'\[\e]133;B\a\]'
+```
+
+If your prompt theme already defines `precmd` or `preexec`, add the `print` lines to those instead.
 
 ## Configure
 

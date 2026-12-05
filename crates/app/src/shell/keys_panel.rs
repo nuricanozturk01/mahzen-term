@@ -4,8 +4,6 @@
 //! would type by hand, and the config watcher applies them live. A chord that another command already has asks for a
 //! second press before it is taken over; chords that would swallow plain typing are refused.
 
-use std::path::PathBuf;
-
 use iced::keyboard::{key::Named, Key, Modifiers};
 use iced::widget::{column, container, mouse_area, row, text, Space};
 use iced::{Background, Border, Element, Length, Padding, Task};
@@ -47,11 +45,6 @@ impl KeysPanel {
             notice: None,
         }
     }
-}
-
-/// The config file the editor writes.
-fn config_path() -> Option<PathBuf> {
-    mahzenterm_platform::config_dir().map(|d| d.join("config.toml"))
 }
 
 /// Read, change and atomically write the config file (blocking: call from a background task).
@@ -252,7 +245,7 @@ impl Shell {
             .get(command)
             .map(|s| s.default_keys.clone())
             .unwrap_or_default();
-        let Some(path) = config_path() else {
+        let Some(path) = self.config_file.clone() else {
             if let Some(p) = self.keys_panel.as_mut() {
                 p.notice = Some(("no config folder is known on this system".into(), true));
             }
@@ -452,6 +445,11 @@ mod tests {
                 Some(&tx),
             );
         }
+    }
+
+    #[test]
+    fn a_test_shell_never_knows_the_users_config_file() {
+        assert_eq!(super::super::tests::shell().config_file, None);
     }
 
     #[test]

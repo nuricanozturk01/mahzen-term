@@ -381,7 +381,34 @@ impl Shared {
                     p.rows.push(row);
                 }
             }
-            osc133::Mark::CommandDone(code) => p.last_exit = code,
+            osc133::Mark::PromptEnd => {
+                let cursor = term.grid().cursor.point;
+                p.input = Some((
+                    term.history_size() as i64 + i64::from(cursor.line.0),
+                    cursor.column.0,
+                ));
+            }
+            osc133::Mark::OutputStart => {
+                if let Some(from) = p.input.take() {
+                    let command = typed(term, from);
+                    if !command.is_empty() {
+                        p.open = Some((command, Instant::now()));
+                    }
+                }
+            }
+            osc133::Mark::CommandDone(code) => {
+                p.last_exit = code;
+                if let Some((command, began)) = p.open.take() {
+                    if p.done.len() >= MAX_PENDING_COMMANDS {
+                        p.done.remove(0);
+                    }
+                    p.done.push(CommandRecord {
+                        command,
+                        exit: code,
+                        took: began.elapsed(),
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -546,6 +573,52 @@ pub struct Session {
 struct Prompts {
     rows: Vec<usize>,
     last_exit: Option<i32>,
+    /// Where the user's input began: line from the top of the history, and column.
+    input: Option<(i64, usize)>,
+    /// The command that runs now.
+    open: Option<(String, Instant)>,
+    done: Vec<CommandRecord>,
+}
+
+/// A command the shell ran, as reported by shell integration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRecord {
+    pub command: String,
+    pub exit: Option<i32>,
+    pub took: Duration,
+}
+
+/// Finished commands kept until the app takes them.
+const MAX_PENDING_COMMANDS: usize = 64;
+/// Longest command line kept (characters).
+const MAX_COMMAND: usize = 2000;
+
+/// The text between where input began and the cursor: the command line the user entered.
+fn typed(term: &Term<Listener>, from: (i64, usize)) -> String {
+    let history = term.history_size() as i64;
+    let cursor = history + i64::from(term.grid().cursor.point.line.0);
+    let mut out = String::new();
+    for line in from.0.max(0)..=cursor.min(from.0 + 20) {
+        let start = if line == from.0 { from.1 } else { 0 };
+        out.extend(line_text(term, line - history).chars().skip(start));
+    }
+    out.trim().chars().take(MAX_COMMAND).collect()
+}
+
+/// One grid line (negative: history) as text, wide-character spacers removed.
+fn line_text(term: &Term<Listener>, line: i64) -> String {
+    let top = -(term.history_size() as i64);
+    if line < top || line >= term.screen_lines() as i64 {
+        return String::new();
+    }
+    let row = &term.grid()[Line(line as i32)];
+    (0..term.columns())
+        .map(|c| &row[Column(c)])
+        .filter(|c| !c.flags.contains(Flags::WIDE_CHAR_SPACER))
+        .map(|c| c.c)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
 }
 
 /// Longest clipboard request kept (characters).
@@ -625,7 +698,7 @@ impl Session {
         for (k, v) in &opts.env {
             cmd.env(k, v);
         }
-        if let Some(dir) = opts.cwd.or_else(mahzenterm_platform::home_dir) {
+        if let Some(dir) = opts.cwd.or_else(mahzenterm_platform::launch_dir) {
             cmd.cwd(dir);
         }
         let child = pair
@@ -1005,6 +1078,39 @@ impl Session {
     /// Exit status the shell reported for the last finished command (needs shell integration).
     pub fn last_exit(&self) -> Option<i32> {
         self.shared.prompts.lock().ok().and_then(|p| p.last_exit)
+    }
+
+    /// Commands finished since the last call (needs shell integration).
+    pub fn take_commands(&self) -> Vec<CommandRecord> {
+        self.shared
+            .prompts
+            .lock()
+            .map(|mut p| std::mem::take(&mut p.done))
+            .unwrap_or_default()
+    }
+
+    /// The last `max` lines of history and screen as `(line from the top of the history, text)`.
+    pub fn recent_lines(&self, max: usize) -> Vec<(usize, String)> {
+        let term = self.term();
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return Vec::new();
+        }
+        let history = term.history_size();
+        let total = history + term.screen_lines();
+        (total.saturating_sub(max)..total)
+            .map(|at| (at, line_text(&term, at as i64 - history as i64)))
+            .collect()
+    }
+
+    /// Scroll so that the line `at` (counted from the top of the history) is near the top of the screen.
+    pub fn scroll_to_line(&self, at: usize) {
+        let mut term = self.term();
+        let history = term.history_size();
+        let wanted = history.saturating_sub(at.saturating_sub(2));
+        let offset = term.grid().display_offset();
+        term.scroll_display(Scroll::Delta(wanted as i32 - offset as i32));
+        drop(term);
+        self.shared.notify();
     }
 
     /// The directory the shell last reported with OSC 7, when it is on this machine (`local_host` is this
@@ -1544,6 +1650,23 @@ mod tests {
         let text: Vec<String> = (0..6).map(|r| snap.row_text(r)).collect();
         assert!(text.iter().any(|l| l.contains("O   K")), "{text:?}");
         assert!(snap.images.is_empty(), "a query places nothing");
+    }
+
+    #[test]
+    fn shell_marks_give_the_command_its_status_and_the_lines_can_be_read() {
+        let s = run(
+            "printf '\\033]133;A\\007$ \\033]133;B\\007make test\\r\\n\\033]133;C\\007boom\\r\\n\\033]133;D;2\\007end'; sleep 3",
+            Size::new(40, 6),
+        );
+        wait_for(&s, |p| (0..6).any(|r| p.row_text(r).contains("end")));
+        let done = s.take_commands();
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert_eq!(
+            (done[0].command.as_str(), done[0].exit),
+            ("make test", Some(2))
+        );
+        assert!(s.take_commands().is_empty(), "taken once");
+        assert!(s.recent_lines(100).iter().any(|(_, l)| l == "boom"));
     }
 
     #[test]

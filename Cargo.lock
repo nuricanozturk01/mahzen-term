@@ -2444,25 +2444,33 @@ checksum = "ef1d73c59a56771343712b22ea5615092c612c16ba291c0979e3105dfeec4890"
 
 [[package]]
 name = "mahzenterm"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "chrono",
  "iced",
  "mahzenterm-ai-sessions",
  "mahzenterm-ai-usage",
+ "mahzenterm-ci",
+ "mahzenterm-cliptools",
  "mahzenterm-config-switcher",
  "mahzenterm-core",
  "mahzenterm-docker",
  "mahzenterm-editor",
  "mahzenterm-editor-bridge",
+ "mahzenterm-errors",
  "mahzenterm-explorer",
  "mahzenterm-git",
+ "mahzenterm-health",
+ "mahzenterm-history",
+ "mahzenterm-jobs",
  "mahzenterm-kubernetes",
  "mahzenterm-lsp",
  "mahzenterm-platform",
  "mahzenterm-plugins",
+ "mahzenterm-ports",
  "mahzenterm-project-search",
+ "mahzenterm-tasks",
  "mahzenterm-term",
  "mahzenterm-tui-store",
  "mahzenterm-ui-kit",
@@ -2479,7 +2487,7 @@ dependencies = [
 
 [[package]]
 name = "mahzenterm-ai-sessions"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "iced",
  "mahzenterm-core",
@@ -2491,7 +2499,7 @@ dependencies = [
 
 [[package]]
 name = "mahzenterm-ai-usage"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "chrono",
  "iced",
@@ -2503,8 +2511,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "mahzenterm-ci"
+version = "2.2.0"
+dependencies = [
+ "iced",
+ "mahzenterm-core",
+ "mahzenterm-ui-kit",
+ "serde_json",
+]
+
+[[package]]
+name = "mahzenterm-cliptools"
+version = "2.2.0"
+dependencies = [
+ "base64",
+ "iced",
+ "mahzenterm-core",
+ "mahzenterm-ui-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "mahzenterm-config-switcher"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "mahzenterm-core",
  "serde",
@@ -2515,7 +2544,7 @@ dependencies = [
 
 [[package]]
 name = "mahzenterm-core"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "insta",
  "notify",
@@ -2530,7 +2559,7 @@ dependencies = [
 
 [[package]]
 name = "mahzenterm-docker"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "iced",
  "mahzenterm-core",
@@ -2541,7 +2570,7 @@ dependencies = [
 
 [[package]]
 name = "mahzenterm-editor"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "iced",
  "insta",
@@ -2572,7 +2601,7 @@ dependencies = [
 
 [[package]]
 name = "mahzenterm-editor-bridge"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "mahzenterm-core",
  "serde",
@@ -2580,8 +2609,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mahzenterm-errors"
+version = "2.2.0"
+dependencies = [
+ "iced",
+ "mahzenterm-core",
+ "mahzenterm-ui-kit",
+]
+
+[[package]]
 name = "mahzenterm-explorer"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "iced",
  "mahzenterm-core",
@@ -2591,7 +2629,7 @@ dependencies = [
 
 [[package]]
 name = "mahzenterm-git"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "iced",
  "mahzenterm-core",
@@ -2601,8 +2639,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "mahzenterm-health"
+version = "2.2.0"
+dependencies = [
+ "iced",
+ "mahzenterm-core",
+ "mahzenterm-ui-kit",
+ "serde",
+]
+
+[[package]]
+name = "mahzenterm-history"
+version = "2.2.0"
+dependencies = [
+ "iced",
+ "mahzenterm-core",
+ "mahzenterm-ui-kit",
+ "serde",
+]
+
+[[package]]
+name = "mahzenterm-jobs"
+version = "2.2.0"
+dependencies = [
+ "iced",
+ "mahzenterm-core",
+ "mahzenterm-ui-kit",
+]
+
+[[package]]
 name = "mahzenterm-kubernetes"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "chrono",
  "iced",
@@ -2615,7 +2682,7 @@ dependencies = [
 
 [[package]]
 name = "mahzenterm-lsp"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "futures-channel",
  "mahzenterm-core",
@@ -2626,7 +2693,7 @@ dependencies = [
 
 [[package]]
 name = "mahzenterm-platform"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "libc",
  "notify",
@@ -2639,7 +2706,7 @@ dependencies = [
 
 [[package]]
 name = "mahzenterm-plugins"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "mahzenterm-core",
  "mahzenterm-ui-kit",
@@ -2652,8 +2719,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mahzenterm-ports"
+version = "2.2.0"
+dependencies = [
+ "iced",
+ "mahzenterm-core",
+ "mahzenterm-ui-kit",
+]
+
+[[package]]
 name = "mahzenterm-project-search"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "mahzenterm-core",
  "regex",
@@ -2661,8 +2737,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mahzenterm-tasks"
+version = "2.2.0"
+dependencies = [
+ "iced",
+ "mahzenterm-core",
+ "mahzenterm-ui-kit",
+]
+
+[[package]]
 name = "mahzenterm-term"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -2677,7 +2762,7 @@ dependencies = [
 
 [[package]]
 name = "mahzenterm-tf"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "base64",
  "ego-tree",
@@ -2699,7 +2784,7 @@ dependencies = [
 
 [[package]]
 name = "mahzenterm-tui-store"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "iced",
  "mahzenterm-core",
@@ -2712,7 +2797,7 @@ dependencies = [
 
 [[package]]
 name = "mahzenterm-ui-kit"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "iced",
  "mahzenterm-core",
@@ -2726,7 +2811,7 @@ dependencies = [
 
 [[package]]
 name = "mahzenterm-viewer"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "calamine",
  "flate2",
@@ -6265,7 +6350,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "cargo_metadata",

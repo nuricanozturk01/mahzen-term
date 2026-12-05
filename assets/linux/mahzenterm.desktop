@@ -9,3 +9,4 @@ Terminal=false
 Categories=System;TerminalEmulator;Development;
 Keywords=terminal;shell;console;editor;
 StartupNotify=true
+StartupWMClass=mahzenterm

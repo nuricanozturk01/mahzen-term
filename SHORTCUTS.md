@@ -62,10 +62,21 @@ cannot be sent away: the key goes to that workspace instead and says so. A works
 | `Ctrl+Alt+F` | Find in files (`Alt+R` regex, `Alt+C` case) |
 | `Ctrl+Alt+O` / `Ctrl+Alt+R` | Open a project / run what the project offers |
 | `Ctrl+Alt+G` / `Ctrl+Alt+Y` / `Ctrl+Alt+K` | Git / Docker / Kubernetes |
+| `Ctrl+Alt+N` | Ports: listening servers (`Enter` open, `c` copy URL, `t` terminal there, `k` free the port) |
+| `Ctrl+Alt+M` | Jobs: what runs in every tab and workspace (`Enter` goes to its pane) |
+| `Ctrl+Alt+I` | Errors from all panes (`Enter` go to it, `o` open the file, `c` copy) |
+| `Ctrl+Alt+Z` | Project tasks (`Enter` runs in a pane, `c` copy the command) |
+| `Ctrl+Alt+H` | Command history (type to search, `Enter` puts it on the command line) |
+| `Ctrl+Alt+C` | CI runs of this branch (`Enter` open, `l` failed log) |
+| `Ctrl+Alt+Shift+H` | Health of your URLs (`Enter` open, `c` copy URL) |
+| `Ctrl+Alt+V` | Decode the clipboard (`Enter` copies the result) |
 | `Ctrl+Alt+S` | App store for terminal tools |
 | `Ctrl+Alt+B` / `Ctrl+Alt+Shift+B` | Browser (Chrome) / text browser |
 | `Ctrl+Alt+W`, `Ctrl+Alt+U`, `Ctrl+Alt+A`, `Ctrl+Alt+J` | Widget cards, token card, AI sessions, go to the session that needs you |
 | `Ctrl+Shift+O` | Selected file in the explorer: open it; selected folder: open it as the project |
+
+In the Ports to Clipboard panels above: arrows move, `r` reads again (except in History, where letters search), `Esc`
+closes. Their live cards are *Widgets: ...* in the command palette.
 
 **In the explorer** (when it has the keyboard): arrows move, `Enter` opens (`Ctrl+Enter` beside), `Backspace` parent folder,
 `.` hidden files, `/` search, `n`/`N` new file/folder, `F2` rename, `Delete` trash, `t`/`s` terminal in a new tab / split,
@@ -109,4 +120,5 @@ Logins stay in the config folder (`tf web --private` for a throw-away profile).
 - Settings live in `~/Library/Application Support/mahzenterm`. Programs started from Finder find Homebrew tools by themselves.
 
 On **Linux Mint / GNOME** the desktop takes `Ctrl+Alt+Arrows`: use `Alt+Shift+Arrows` for pane focus. On **KDE** use
-`Ctrl+Alt+Shift+D` to detach a pane. On **Windows** keep `conpty.dll` and `OpenConsole.exe` from the zip next to `mahzenterm.exe` for the browser.
+`Ctrl+Alt+Shift+D` to detach a pane. On **Windows** the installer
+puts `conpty.dll` and `OpenConsole.exe` next to `mahzenterm.exe` (the browser needs them).

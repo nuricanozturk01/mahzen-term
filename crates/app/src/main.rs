@@ -33,6 +33,19 @@ pub(crate) fn app_icon() -> Option<iced::window::Icon> {
     iced::window::icon::from_rgba(ICON_RGBA.to_vec(), ICON_SIZE, ICON_SIZE).ok()
 }
 
+/// Basename of `assets/linux/mahzenterm.desktop`.
+const APP_ID: &str = "mahzenterm";
+
+/// What every window the app opens starts from: the icon and the application id.
+pub(crate) fn window_defaults() -> iced::window::Settings {
+    let mut settings = iced::window::Settings {
+        icon: app_icon(),
+        ..iced::window::Settings::default()
+    };
+    mahzenterm_platform::set_application_id!(settings, APP_ID);
+    settings
+}
+
 fn run() -> anyhow::Result<()> {
     if std::env::args().any(|a| a == "--version" || a == "-V") {
         mahzenterm_platform::console::attach_parent_console();

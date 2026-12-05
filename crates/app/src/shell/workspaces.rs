@@ -283,8 +283,7 @@ impl Shell {
         let (id, open) = window::open(window::Settings {
             size: NEW_WINDOW,
             min_size: Some(Size::new(320.0, 200.0)),
-            icon: crate::app_icon(),
-            ..window::Settings::default()
+            ..crate::window_defaults()
         });
         self.ws_windows.insert(id, moved);
         self.win_sizes.insert(id, NEW_WINDOW);

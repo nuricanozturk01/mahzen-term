@@ -18,7 +18,7 @@ use super::{Message, Shell};
 pub(super) const DOCK_W: f32 = mahzenterm_explorer::PANEL_W;
 
 /// Where the `tf` helper lives: next to this executable when installed together, else on the PATH.
-fn tf_program() -> String {
+pub(super) fn tf_program() -> String {
     std::env::current_exe()
         .ok()
         .and_then(|exe| {

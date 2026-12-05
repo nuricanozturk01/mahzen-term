@@ -16,6 +16,6 @@ pub use keys::{encode_key, Key, Mods};
 pub use mouse::{encode_mouse, MouseEncoding, MouseKind, MouseLevel};
 pub use palette::{Palette, Rgb};
 pub use session::{
-    is_openable, Cell, CellFlags, Cursor, LinkSpan, Mark, Session, SessionError, Size, Snapshot,
-    SpawnOptions,
+    is_openable, Cell, CellFlags, CommandRecord, Cursor, LinkSpan, Mark, Session, SessionError,
+    Size, Snapshot, SpawnOptions,
 };

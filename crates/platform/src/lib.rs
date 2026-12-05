@@ -1,6 +1,7 @@
 //! OS abstraction: PTY, shell detection, directories, clipboard.
 
 pub mod console;
+pub mod net;
 pub mod notify;
 pub mod proc;
 pub mod sysstats;
@@ -77,6 +78,72 @@ pub const fn is_macos() -> bool {
 pub fn home_dir() -> Option<std::path::PathBuf> {
     let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     std::env::var_os(var).map(Into::into)
+}
+
+/// Where a terminal with no folder of its own starts: the folder the app was started in ("Open in Terminal",
+/// `mahzenterm` typed in a shell), else home. Launchers that start apps in a system folder (`/`, the program's own
+/// folder, the Windows directory) do not count as a choice.
+pub fn launch_dir() -> Option<std::path::PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(std::path::Path::to_path_buf));
+    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from);
+    pick_launch_dir(
+        std::env::current_dir().ok(),
+        exe_dir.as_deref(),
+        system.as_deref(),
+    )
+    .or_else(home_dir)
+}
+
+fn pick_launch_dir(
+    current: Option<std::path::PathBuf>,
+    exe_dir: Option<&std::path::Path>,
+    system: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    current.filter(|d| {
+        d.parent().is_some()
+            && Some(d.as_path()) != exe_dir
+            && !system.is_some_and(|s| d.starts_with(s))
+    })
+}
+
+/// Set the application id (X11 `WM_CLASS`, Wayland `app_id`) on iced window settings, so that task bars group the
+/// windows and match them to `mahzenterm.desktop`. A macro because only the Linux build of iced has the field, and
+/// this crate does not depend on iced.
+#[cfg(target_os = "linux")]
+#[macro_export]
+macro_rules! set_application_id {
+    ($settings:expr, $id:expr) => {
+        $settings.platform_specific.application_id = String::from($id)
+    };
+}
+
+/// No application id outside Linux.
+#[cfg(not(target_os = "linux"))]
+#[macro_export]
+macro_rules! set_application_id {
+    ($settings:expr, $id:expr) => {
+        let _ = (&mut $settings, $id);
+    };
+}
+
+/// Write a file only its owner can read (a history of commands, for example), through a temporary file.
+pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    open.open(&tmp)?.write_all(bytes)?;
+    std::fs::rename(&tmp, path)
 }
 
 /// This machine's host name (empty when it cannot be read).
@@ -254,6 +321,22 @@ pub fn open_url(url: &str) -> Result<(), OpenError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_launch_folder_counts_unless_a_launcher_picked_a_system_one() {
+        use std::path::{Path, PathBuf};
+        let pick = |d: &str| {
+            super::pick_launch_dir(
+                Some(PathBuf::from(d)),
+                Some(Path::new("/opt/app")),
+                Some(Path::new("/windows")),
+            )
+        };
+        assert_eq!(pick("/work/repo"), Some(PathBuf::from("/work/repo")));
+        assert_eq!(pick("/"), None);
+        assert_eq!(pick("/opt/app"), None);
+        assert_eq!(pick("/windows/system32"), None);
+    }
+
     #[test]
     fn the_cache_dir_follows_the_platform_rules_and_needs_a_home() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {

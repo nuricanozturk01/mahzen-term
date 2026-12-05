@@ -132,8 +132,7 @@ impl Shell {
         let (id, open) = window::open(window::Settings {
             size: s.window_size(),
             min_size: Some(Size::new(240.0, 160.0)),
-            icon: crate::app_icon(),
-            ..window::Settings::default()
+            ..crate::window_defaults()
         });
         self.windows.insert(id, s);
         open.map(|_| Message::Noop)

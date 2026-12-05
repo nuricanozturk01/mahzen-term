@@ -57,6 +57,8 @@ mod project_panel;
 mod sessions_card;
 mod store_panel;
 mod surface;
+mod toolbox;
+mod tools_panel;
 mod usage_card;
 mod widgets;
 mod workspaces;
@@ -449,7 +451,14 @@ pub struct Shell {
     lsp_rx: lsp::EventRx,
     git_panel: Option<mahzenterm_git::Panel>,
     keys_panel: Option<keys_panel::KeysPanel>,
+    /// The user's `config.toml`, which the shortcut editor writes. Only a real start knows it, never a test.
+    config_file: Option<PathBuf>,
     docker_panel: Option<mahzenterm_docker::Panel>,
+    ports_panel: Option<mahzenterm_ports::Panel>,
+    /// The selected row of the jobs panel while it is open.
+    jobs_panel: Option<usize>,
+    jobs: mahzenterm_jobs::Tracker,
+    toolbox: toolbox::Toolbox,
     git_branch: String,
     /// "Go to File" / "Find in Files" overlay.
     finder: Option<finder::Finder>,
@@ -652,6 +661,9 @@ impl Default for Startup {
     }
 }
 
+/// How long after opening the main window asks for keyboard focus.
+const FOCUS_DELAY: Duration = Duration::from_millis(200);
+
 const MIN_FONT: f32 = 6.0;
 const MAX_FONT: f32 = 72.0;
 
@@ -713,6 +725,11 @@ pub enum Message {
     DockerList(Result<Vec<mahzenterm_docker::Container>, String>),
     DockerDone(Result<String, String>),
     DockerClose,
+    PortsList(Result<Vec<mahzenterm_ports::Server>, String>),
+    PortsStopped(Result<String, String>),
+    JobsList(Vec<mahzenterm_jobs::Running>),
+    Toolbox(toolbox::Msg),
+    ToolsClose,
     FinderIndex(PathBuf, Vec<String>),
     /// See whether a pane has gone quiet and its history can be packed.
     Compact(PaneKey),
@@ -835,8 +852,7 @@ impl Shell {
             decorations: !shell.bars.custom_titlebar,
             // Closing the main window goes through `quit`, which saves the layout first.
             exit_on_close_request: false,
-            icon: crate::app_icon(),
-            ..window::Settings::default()
+            ..crate::window_defaults()
         });
         shell.main_window = Some(id);
         let maximize = if shell.start_maximized {
@@ -844,7 +860,12 @@ impl Shell {
         } else {
             Task::none()
         };
-        (shell, Task::batch([open.map(|_| Message::Noop), maximize]))
+        // Cinnamon (and other "smart focus" window managers) may leave a new window unfocused, for example after
+        // Ctrl+Alt+T. Ask for focus once the window is on screen; before that the request is ignored.
+        let focus = open
+            .then(|id| Task::perform(crate::offload::sleep(FOCUS_DELAY), move |()| id))
+            .then(window::gain_focus);
+        (shell, Task::batch([focus, maximize]))
     }
 
     /// Run a window task on the main window (not on whichever window opened last).
@@ -874,7 +895,7 @@ impl Shell {
             dir.join("config.toml"),
             project,
         )))));
-        Self::build(
+        let mut shell = Self::build(
             config,
             Startup {
                 state,
@@ -883,7 +904,10 @@ impl Shell {
                 themes,
                 problem,
             },
-        )
+        );
+        shell.config_file = Some(dir.join("config.toml"));
+        shell.toolbox.use_history_files(&dir);
+        shell
     }
 
     /// Build the shell from an explicit config (tests use defaults, never the user's files).
@@ -1088,7 +1112,12 @@ impl Shell {
             lsp_rx: Arc::new(Mutex::new(Some(lsp_rx))),
             git_panel: None,
             keys_panel: None,
+            config_file: None,
             docker_panel: None,
+            ports_panel: None,
+            jobs_panel: None,
+            jobs: mahzenterm_jobs::Tracker::default(),
+            toolbox: toolbox::Toolbox::new(&config),
             git_branch: String::new(),
             finder: None,
             explorer_return: HashSet::new(),
@@ -1622,6 +1651,7 @@ impl Shell {
         self.osc52 = config.terminal.osc52;
         self.editor_pref = editor_pref(config);
         self.docker_program = docker_program(config);
+        self.toolbox.configure(config);
         self.lsp_settings = config.module("lsp").unwrap_or_default();
         self.plugin_settings = config.module("plugins").unwrap_or_default();
         self.usage_settings = usage_settings(config);
@@ -1758,6 +1788,14 @@ impl Shell {
             id::BROWSER_TEXT => self.open_browser(true),
             mahzenterm_git::id::PANEL => return self.open_git_panel(),
             mahzenterm_docker::id::PANEL => return self.open_docker_panel(),
+            mahzenterm_ports::id::PANEL => return self.open_ports_panel(),
+            mahzenterm_jobs::id::PANEL => return self.open_jobs_panel(),
+            mahzenterm_tasks::id::PANEL => return self.open_tool(toolbox::Tool::Tasks),
+            mahzenterm_errors::id::PANEL => return self.open_tool(toolbox::Tool::Errors),
+            mahzenterm_history::id::PANEL => return self.open_tool(toolbox::Tool::History),
+            mahzenterm_health::id::PANEL => return self.open_tool(toolbox::Tool::Health),
+            mahzenterm_ci::id::PANEL => return self.open_tool(toolbox::Tool::Ci),
+            mahzenterm_cliptools::id::PANEL => return self.open_tool(toolbox::Tool::Clip),
             mahzenterm_lsp::id::RESTART => self.lsp_restart(),
             mahzenterm_lsp::id::STATUS => self.lsp_status(),
             mahzenterm_lsp::id::INSTALL => self.lsp_install(),
@@ -1996,7 +2034,16 @@ impl Shell {
         // A message that belongs to a workspace window other than the main one is handled with that workspace as
         // the current one, then the main window's workspace is current again (see `workspaces.rs`).
         let entered = self.enter_workspace_of(&message);
+        let woke = match &message {
+            Message::Wake(key) => Some(*key),
+            _ => None,
+        };
         let task = self.update_inner(message);
+        if let Some(key) = woke {
+            let key = self.wake_alias.get(&key).copied().unwrap_or(key);
+            let noticed = self.after_output(key);
+            self.queued.push(noticed);
+        }
         if entered {
             self.leave_workspace_window();
         }
@@ -2219,6 +2266,15 @@ impl Shell {
             Message::DockerList(r) => self.on_docker_list(r),
             Message::DockerDone(r) => return self.on_docker_done(r),
             Message::DockerClose => self.docker_panel = None,
+            Message::PortsList(r) => self.on_ports_list(r),
+            Message::PortsStopped(r) => return self.on_ports_stopped(r),
+            Message::JobsList(list) => return self.on_jobs_list(list),
+            Message::Toolbox(m) => return self.on_toolbox(m),
+            Message::ToolsClose => {
+                self.ports_panel = None;
+                self.jobs_panel = None;
+                self.toolbox.panel = None;
+            }
             Message::FinderIndex(root, idx) => return self.on_finder_index(&root, idx),
             Message::FinderHits(g, r) => self.on_finder_hits(g, r),
             Message::References(root, items) => self.show_references(root, items),
@@ -2577,6 +2633,15 @@ impl Shell {
         if self.docker_panel.is_some() {
             return self.docker_key(key, modifiers, text);
         }
+        if self.ports_panel.is_some() {
+            return self.ports_key(key, modifiers, text);
+        }
+        if self.jobs_panel.is_some() {
+            return self.jobs_key(key);
+        }
+        if self.toolbox.panel.is_some() {
+            return self.toolbox_key(key, modifiers, text);
+        }
         if self.git_panel.is_some() {
             return self.git_key(key, modifiers, text);
         }
@@ -2689,6 +2754,9 @@ impl Shell {
             || self.keys_panel.is_some()
             || self.git_panel.is_some()
             || self.docker_panel.is_some()
+            || self.ports_panel.is_some()
+            || self.jobs_panel.is_some()
+            || self.toolbox.panel.is_some()
             || self.kube_panel.is_some()
     }
 
@@ -2876,6 +2944,12 @@ impl Shell {
         }
         if let Some(k) = self.keys_view() {
             return stack![base, k].into();
+        }
+        if let Some(p) = self.toolbox_view() {
+            return stack![base, p].into();
+        }
+        if let Some(p) = self.tools_view() {
+            return stack![base, p].into();
         }
         if let Some(d) = self.docker_view() {
             return stack![base, d].into();
