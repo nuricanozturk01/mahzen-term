@@ -128,6 +128,19 @@ cargo install mahzenterm mahzenterm-tf
 mahzenterm
 ```
 
+Or from the Repsy registry. Tell cargo about it once, in `~/.cargo/config.toml`:
+
+```toml
+[registries]
+repsy = { index = "sparse+https://repo.repsy.io/nuricanozturk/mahzenterm/" }
+```
+
+Then:
+
+```sh
+cargo install mahzenterm mahzenterm-tf --registry repsy
+```
+
 Needs Rust 1.99 or newer. On Linux install the build libraries first:
 
 ```sh

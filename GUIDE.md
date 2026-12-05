@@ -30,6 +30,8 @@ mahzenterm --version
 Close MahzenTerm and start it again to run the new version. Your settings in the config folder are kept.
 To go back to an earlier version add `--version 2.0.1`; to rebuild the same version add `--force`.
 
+If you installed from Repsy, add `--registry repsy` to `cargo info` and `cargo install`.
+
 Remove: `cargo uninstall mahzenterm mahzenterm-tf`.
 
 ## Make it your default terminal
