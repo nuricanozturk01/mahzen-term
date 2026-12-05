@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = ["repsy"]
+publish = ["crates-io", "repsy"]
 description = "MahzenTerm terminal engine: VT parsing, PTY sessions, mouse reporting and graphics protocols"
 repository.workspace = true
 homepage.workspace = true
@@ -21,7 +21,7 @@ portable-pty = "0.9.0"
 thiserror = "2.0.21"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
-mahzenterm-platform = { path = "../platform", version = "2.2.0", registry = "repsy" }
+mahzenterm-platform = { path = "../platform", version = "2.2.0" }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false }

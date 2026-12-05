@@ -19,11 +19,11 @@ Optional tools, each feature tells you what is missing:
 
 ## Updating when a new version is out
 
-Run the install command again. Cargo sees that the registry has a newer version, builds it and replaces the old one:
+Run the install command again. Cargo sees that crates.io has a newer version, builds it and replaces the old one:
 
 ```sh
-cargo info mahzenterm --registry repsy                     # the newest published version
-cargo install mahzenterm mahzenterm-tf --registry repsy    # update both
+cargo info mahzenterm                     # the newest published version
+cargo install mahzenterm mahzenterm-tf    # update both
 mahzenterm --version
 ```
 

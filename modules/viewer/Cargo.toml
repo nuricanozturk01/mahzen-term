@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = ["repsy"]
+publish = ["crates-io", "repsy"]
 description = "MahzenTerm module: viewers for documents, archives, databases and binary files"
 repository.workspace = true
 homepage.workspace = true
@@ -15,7 +15,7 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
-mahzenterm-core = { path = "../../crates/core", version = "2.2.0", registry = "repsy" }
+mahzenterm-core = { path = "../../crates/core", version = "2.2.0" }
 calamine = "0.39"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 pulldown-cmark = { version = "0.13", default-features = false }

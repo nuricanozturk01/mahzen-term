@@ -1,8 +1,7 @@
 [alias]
 xtask = "run -p xtask --"
 
-# The registry the workspace crates are published to. The crates name it in their dependencies (`registry = "repsy"`),
-# so cargo has to know it on every machine, CI included. The address is public; the token is not here (it lives in the
-# publisher's own ~/.cargo/credentials.toml).
+# The second registry the workspace crates can be published to (the first is crates.io, see xtask/publish-crates.sh).
+# The address is public; the token is not here (it lives in the publisher's own ~/.cargo/credentials.toml).
 [registries]
 repsy = { index = "sparse+https://repo.repsy.io/nuricanozturk/mahzenterm/" }

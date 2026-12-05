@@ -121,17 +121,10 @@ Ready-made packages are on the [releases page](https://github.com/nuricanozturk0
 `.dmg` (macOS, Apple silicon) and `-setup.exe` (Windows, installs for the current user and can
 add `tf` to your PATH).
 
-Or build with cargo. Tell cargo about the registry once, in `~/.cargo/config.toml`:
-
-```toml
-[registries]
-repsy = { index = "sparse+https://repo.repsy.io/nuricanozturk/mahzenterm/" }
-```
-
-Then:
+Or build with cargo, from [crates.io](https://crates.io/crates/mahzenterm):
 
 ```sh
-cargo install mahzenterm mahzenterm-tf --registry repsy
+cargo install mahzenterm mahzenterm-tf
 mahzenterm
 ```
 

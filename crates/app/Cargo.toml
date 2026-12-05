@@ -4,7 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = ["repsy"]
+publish = ["crates-io", "repsy"]
+readme = "README.md"
 description = "MahzenTerm: a terminal with depth - terminal, code editor with language servers, browser and workspaces in one fast native window"
 repository.workspace = true
 homepage.workspace = true
@@ -20,28 +21,28 @@ gpu = ["iced/wgpu"]
 
 [dependencies]
 iced = { workspace = true }
-mahzenterm-core = { path = "../core", version = "2.2.0", registry = "repsy" }
-mahzenterm-explorer = { path = "../../modules/explorer", version = "2.2.0", registry = "repsy" }
-mahzenterm-editor = { path = "../../modules/editor", version = "2.2.0", registry = "repsy" }
-mahzenterm-editor-bridge = { path = "../../modules/editor-bridge", version = "2.2.0", registry = "repsy" }
-mahzenterm-ai-usage = { path = "../../modules/ai-usage", version = "2.2.0", registry = "repsy" }
-mahzenterm-ai-sessions = { path = "../../modules/ai-sessions", version = "2.2.0", registry = "repsy" }
-mahzenterm-config-switcher = { path = "../../modules/config-switcher", version = "2.2.0", registry = "repsy" }
-mahzenterm-kubernetes = { path = "../../modules/kubernetes", version = "2.2.0", registry = "repsy" }
-mahzenterm-tui-store = { path = "../../modules/tui-store", version = "2.2.0", registry = "repsy" }
-mahzenterm-docker = { path = "../../modules/docker", version = "2.2.0", registry = "repsy" }
-mahzenterm-lsp = { path = "../../modules/lsp", version = "2.2.0", registry = "repsy" }
-mahzenterm-plugins = { path = "../../modules/plugins", version = "2.2.0", registry = "repsy" }
-mahzenterm-project-search = { path = "../../modules/project-search", version = "2.2.0", registry = "repsy" }
-mahzenterm-jobs = { path = "../../modules/jobs", version = "2.2.0", registry = "repsy" }
-mahzenterm-ports = { path = "../../modules/ports", version = "2.2.0", registry = "repsy" }
-mahzenterm-tasks = { path = "../../modules/tasks", version = "2.2.0", registry = "repsy" }
-mahzenterm-errors = { path = "../../modules/errors", version = "2.2.0", registry = "repsy" }
-mahzenterm-history = { path = "../../modules/history", version = "2.2.0", registry = "repsy" }
-mahzenterm-health = { path = "../../modules/health", version = "2.2.0", registry = "repsy" }
-mahzenterm-ci = { path = "../../modules/ci", version = "2.2.0", registry = "repsy" }
-mahzenterm-cliptools = { path = "../../modules/cliptools", version = "2.2.0", registry = "repsy" }
-mahzenterm-git = { path = "../../modules/git", version = "2.2.0", registry = "repsy" }
+mahzenterm-core = { path = "../core", version = "2.2.0" }
+mahzenterm-explorer = { path = "../../modules/explorer", version = "2.2.0" }
+mahzenterm-editor = { path = "../../modules/editor", version = "2.2.0" }
+mahzenterm-editor-bridge = { path = "../../modules/editor-bridge", version = "2.2.0" }
+mahzenterm-ai-usage = { path = "../../modules/ai-usage", version = "2.2.0" }
+mahzenterm-ai-sessions = { path = "../../modules/ai-sessions", version = "2.2.0" }
+mahzenterm-config-switcher = { path = "../../modules/config-switcher", version = "2.2.0" }
+mahzenterm-kubernetes = { path = "../../modules/kubernetes", version = "2.2.0" }
+mahzenterm-tui-store = { path = "../../modules/tui-store", version = "2.2.0" }
+mahzenterm-docker = { path = "../../modules/docker", version = "2.2.0" }
+mahzenterm-lsp = { path = "../../modules/lsp", version = "2.2.0" }
+mahzenterm-plugins = { path = "../../modules/plugins", version = "2.2.0" }
+mahzenterm-project-search = { path = "../../modules/project-search", version = "2.2.0" }
+mahzenterm-jobs = { path = "../../modules/jobs", version = "2.2.0" }
+mahzenterm-ports = { path = "../../modules/ports", version = "2.2.0" }
+mahzenterm-tasks = { path = "../../modules/tasks", version = "2.2.0" }
+mahzenterm-errors = { path = "../../modules/errors", version = "2.2.0" }
+mahzenterm-history = { path = "../../modules/history", version = "2.2.0" }
+mahzenterm-health = { path = "../../modules/health", version = "2.2.0" }
+mahzenterm-ci = { path = "../../modules/ci", version = "2.2.0" }
+mahzenterm-cliptools = { path = "../../modules/cliptools", version = "2.2.0" }
+mahzenterm-git = { path = "../../modules/git", version = "2.2.0" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -49,9 +50,9 @@ toml = "0.9"
 tokio = { version = "1", features = ["rt", "time", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-mahzenterm-platform = { path = "../platform", version = "2.2.0", registry = "repsy" }
-mahzenterm-term = { path = "../term", version = "2.2.0", registry = "repsy" }
-mahzenterm-ui-kit = { path = "../ui-kit", version = "2.2.0", registry = "repsy" }
+mahzenterm-platform = { path = "../platform", version = "2.2.0" }
+mahzenterm-term = { path = "../term", version = "2.2.0" }
+mahzenterm-ui-kit = { path = "../ui-kit", version = "2.2.0" }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 
 [dev-dependencies]

@@ -27,6 +27,14 @@
       <sourceFolder url="file://$MODULE_DIR$/modules/project-search/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/modules/tui-store/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/modules/lsp/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/ci/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/cliptools/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/errors/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/health/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/history/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/jobs/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/ports/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/modules/tasks/src" isTestSource="false" />
       <excludeFolder url="file://$MODULE_DIR$/target" />
     </content>
     <orderEntry type="inheritedJdk" />

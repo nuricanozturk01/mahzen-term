@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = ["repsy"]
+publish = ["crates-io", "repsy"]
 description = "MahzenTerm module: Docker containers panel"
 repository.workspace = true
 homepage.workspace = true
@@ -15,8 +15,8 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
-mahzenterm-core = { path = "../../crates/core", version = "2.2.0", registry = "repsy" }
+mahzenterm-core = { path = "../../crates/core", version = "2.2.0" }
 iced = { workspace = true }
-mahzenterm-ui-kit = { path = "../../crates/ui-kit", version = "2.2.0", registry = "repsy" }
+mahzenterm-ui-kit = { path = "../../crates/ui-kit", version = "2.2.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
