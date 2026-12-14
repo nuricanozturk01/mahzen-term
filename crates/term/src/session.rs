@@ -3,7 +3,8 @@
 use crate::governor::Governor;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -172,6 +173,8 @@ pub struct Snapshot {
     /// Cursor colour from the active palette.
     pub cursor_color: Rgb,
     pub display_offset: usize,
+    /// Lines of scrollback above the screen (none on the alternate screen).
+    pub history: usize,
     /// Targets of OSC 8 hyperlinks on screen, indexed by `Cell::link - 1`.
     pub links: Vec<String>,
     /// Images to draw over the cells they cover.
@@ -338,7 +341,10 @@ impl Snapshot {
 }
 
 struct Shared {
-    writer: Mutex<Box<dyn Write + Send>>,
+    /// Input for the program, written by its own thread: a program that does not read must never block the caller.
+    input: mpsc::Sender<Vec<u8>>,
+    /// Bytes handed to the writer thread and not yet written.
+    queued: Arc<AtomicUsize>,
     title: Mutex<Option<String>>,
     size: Mutex<Size>,
     palette: Mutex<Palette>,
@@ -483,10 +489,13 @@ impl Shared {
     }
 
     fn write(&self, bytes: &[u8]) {
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(bytes);
-            let _ = w.flush();
+        // Input beyond the bound is dropped: a program that asks questions and never reads the answers must not use up
+        // the memory.
+        if self.queued.load(Ordering::Acquire) > MAX_QUEUED_INPUT {
+            return;
         }
+        self.queued.fetch_add(bytes.len(), Ordering::AcqRel);
+        let _ = self.input.send(bytes.to_vec());
     }
 
     fn notify(&self) {
@@ -621,6 +630,9 @@ fn line_text(term: &Term<Listener>, line: i64) -> String {
         .to_owned()
 }
 
+/// Most input kept waiting for a program that is not reading (one larger paste still goes through).
+const MAX_QUEUED_INPUT: usize = 8 * 1024 * 1024;
+
 /// Longest clipboard request kept (characters).
 const MAX_CLIPBOARD_CHARS: usize = 1_000_000;
 
@@ -719,8 +731,10 @@ impl Session {
             .take_writer()
             .map_err(|e| SessionError::Pty(e.to_string()))?;
 
+        let (input, queued) = spawn_writer(writer)?;
         let shared = Arc::new(Shared {
-            writer: Mutex::new(writer),
+            input,
+            queued,
             title: Mutex::new(None),
             size: Mutex::new(size),
             palette: Mutex::new(opts.palette),
@@ -909,6 +923,16 @@ impl Session {
     /// Scroll the viewport: positive lines go back in history.
     pub fn scroll(&self, lines: i32) {
         self.term().scroll_display(Scroll::Delta(lines));
+        self.shared.notify();
+    }
+
+    /// Show the screen `offset` lines back in history (clamped to what there is).
+    pub fn scroll_to(&self, offset: usize) {
+        let mut term = self.term();
+        let wanted = offset.min(term.history_size()) as i32;
+        let now = term.grid().display_offset() as i32;
+        term.scroll_display(Scroll::Delta(wanted - now));
+        drop(term);
         self.shared.notify();
     }
 
@@ -1295,6 +1319,7 @@ impl Session {
             bg: palette.bg,
             cursor_color: palette.cursor,
             display_offset: offset,
+            history: term.history_size(),
             links,
             images: self.visible_images(&term, offset),
             mouse: mouse_level_of(content.mode),
@@ -1352,6 +1377,26 @@ fn pty_size(s: Size) -> PtySize {
 enum StreamEvent {
     Mark(osc133::Mark),
     Gfx(gfx::Raw),
+}
+
+/// Writes queued input to the PTY. The thread ends once the session is gone and the queue is empty.
+fn spawn_writer(
+    mut writer: Box<dyn Write + Send>,
+) -> Result<(mpsc::Sender<Vec<u8>>, Arc<AtomicUsize>), SessionError> {
+    let (input, queue) = mpsc::channel::<Vec<u8>>();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let waiting = queued.clone();
+    std::thread::Builder::new()
+        .name("mahzenterm-pty-writer".into())
+        .spawn(move || {
+            for bytes in queue {
+                let _ = writer.write_all(&bytes);
+                let _ = writer.flush();
+                waiting.fetch_sub(bytes.len(), Ordering::AcqRel);
+            }
+        })
+        .map_err(|e| SessionError::Pty(e.to_string()))?;
+    Ok((input, queued))
 }
 
 fn spawn_reader(
@@ -1925,6 +1970,22 @@ mod tests {
     }
 
     #[test]
+    fn writing_to_a_program_that_does_not_read_never_blocks_the_caller() {
+        // The UI thread writes keys, mouse reports and pastes; a busy program must not freeze the window.
+        let s = run("stty raw -echo; printf ready; sleep 5", Size::new(40, 5));
+        wait_for(&s, |p| screen_text(p).contains("ready"));
+        let began = Instant::now();
+        s.paste(&"x".repeat(1 << 20));
+        s.write(b"y");
+        let _ = s.snapshot();
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
+    #[test]
     fn paste_strips_escape_characters() {
         let s = run("cat", Size::new(40, 5));
         s.paste("a\x1bb");
@@ -1966,6 +2027,11 @@ mod tests {
         assert_ne!(screen_text(&up), screen_text(&bottom));
         s.scroll_to_bottom();
         assert_eq!(s.snapshot().display_offset, 0);
+        assert_eq!(up.history, 96);
+        s.scroll_to(usize::MAX);
+        assert_eq!(s.snapshot().display_offset, 96);
+        s.scroll_to(3);
+        assert_eq!(s.snapshot().display_offset, 3);
     }
 
     #[test]

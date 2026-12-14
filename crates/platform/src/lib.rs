@@ -319,8 +319,37 @@ pub fn open_url(url: &str) -> Result<(), OpenError> {
         .map_err(|e| OpenError::Launch(e.to_string()))
 }
 
+/// `path` as one word of a shell command line, for typing into a terminal. `None` when it cannot be typed safely:
+/// a control character (a newline, say) in a file name would act as a key press.
+pub fn quote_path(path: &std::path::Path) -> Option<String> {
+    let text = path.to_str()?;
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        Some(format!("\"{text}\""))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(format!("'{}'", text.replace('\'', "'\\''")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn dropped_paths_are_quoted_for_the_shell() {
+        let quote = |p: &str| super::quote_path(std::path::Path::new(p));
+        assert_eq!(
+            quote("/a/my video.mp4").as_deref(),
+            Some("'/a/my video.mp4'")
+        );
+        assert_eq!(quote("/a/it's.png").as_deref(), Some("'/a/it'\\''s.png'"));
+        assert_eq!(quote("/a/x\nrm -rf ~"), None);
+    }
+
     #[test]
     fn the_launch_folder_counts_unless_a_launcher_picked_a_system_one() {
         use std::path::{Path, PathBuf};

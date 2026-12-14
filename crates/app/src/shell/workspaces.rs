@@ -83,7 +83,9 @@ impl Shell {
     /// click on a tab or pane of it, an editor event of it.
     fn message_workspace(&self, m: &Message) -> Option<u64> {
         let tab = match m {
-            Message::KeyIn(win, _) => return self.ws_windows.get(win).copied(),
+            Message::KeyIn(win, _) | Message::FileDropped(win, _) => {
+                return self.ws_windows.get(win).copied()
+            }
             Message::SelectTab(t) | Message::CloseTab(t) => *t,
             Message::FocusPane(k)
             | Message::View(k, _)

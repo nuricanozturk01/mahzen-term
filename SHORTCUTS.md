@@ -51,6 +51,9 @@ cannot be sent away: the key goes to that workspace instead and says so. A works
 | `Ctrl+=` or `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Font larger / smaller / reset |
 | `Ctrl+click` (`Cmd+click` on a Mac) | Open the link or `file:line` under the pointer |
 | `Shift`+drag | Select text even while vim or tmux has the mouse |
+| Right click | Copy the selection (`Shift`+drag first while a program has the mouse) |
+| Drop a file on the window | Type its quoted path into the terminal |
+| Scrollbar (right edge) | Drag or click to move through the scrollback; full-screen programs scroll themselves |
 
 ## Workspace tools
 

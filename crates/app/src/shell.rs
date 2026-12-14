@@ -708,6 +708,8 @@ pub enum Message {
     FocusPane(PaneKey),
     KeyIn(window::Id, keyboard::Event),
     PasteTo(PaneKey, Option<String>),
+    /// A file dragged from another program onto a window.
+    FileDropped(window::Id, PathBuf),
     Lsp(mahzenterm_lsp::Event),
     LspFlush(PaneKey),
     /// Time to look for language servers nobody uses.
@@ -2464,6 +2466,7 @@ impl Shell {
                 return self.update_inner(Message::Key(ev));
             }
             Message::PasteTo(key, t) => self.paste_to(key, t),
+            Message::FileDropped(id, path) => self.drop_file(id, &path),
         }
         Task::none()
     }
@@ -2596,6 +2599,13 @@ impl Shell {
         };
         match action {
             ViewAction::Scroll(lines) => session.scroll(lines),
+            ViewAction::ScrollTo(offset) => session.scroll_to(offset),
+            ViewAction::Copy => {
+                if let Some(text) = session.selection_text() {
+                    self.clip_out = Some(text);
+                    session.select_clear();
+                }
+            }
             ViewAction::Mouse { kind, col, row } => {
                 // Sent only while the program wants it; a click also ends any selection of ours.
                 if matches!(
@@ -3154,6 +3164,9 @@ impl Shell {
 fn key_event(event: Event, status: event::Status, id: window::Id) -> Option<Message> {
     match (event, status) {
         (Event::Keyboard(k), event::Status::Ignored) => Some(Message::KeyIn(id, k)),
+        (Event::Window(window::Event::FileDropped(path)), _) => {
+            Some(Message::FileDropped(id, path))
+        }
         (Event::Window(window::Event::Focused), _) => Some(Message::WindowFocus(id, true)),
         (Event::Window(window::Event::Unfocused), _) => Some(Message::WindowFocus(id, false)),
         _ => None,

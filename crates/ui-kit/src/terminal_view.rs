@@ -8,7 +8,7 @@
 
 use crate::glyphs;
 use iced::advanced::text::Renderer as _;
-use iced::advanced::{layout, renderer, widget, Layout, Widget};
+use iced::advanced::{layout, renderer, widget, Layout, Renderer as _, Widget};
 use iced::mouse;
 use iced::widget::canvas::{self, Cache, Frame, Geometry, Path, Stroke};
 use iced::{
@@ -112,6 +112,10 @@ pub enum ViewAction {
         row: u16,
     },
     Release,
+    /// Right click: copy the selection.
+    Copy,
+    /// The scrollbar was dragged: show the screen this many lines back.
+    ScrollTo(usize),
     /// The program on the screen asked for mouse reports: this is the pointer event to send it (Shift held keeps
     /// the terminal's own selection and scrolling).
     Mouse {
@@ -140,6 +144,37 @@ pub struct Interaction {
     /// Link under the pointer while `command` is held.
     hover: Option<LinkSpan>,
     last_click: Option<(std::time::Instant, u16, u16, u8)>,
+    /// The scrollbar thumb is being dragged, held this far below its top.
+    scrollbar: Option<f32>,
+    /// The right button was used to copy: the program must not see it being released.
+    copied: bool,
+}
+
+/// Width of the drawn scrollbar and of the strip at the right edge that grabs it.
+const SCROLLBAR_WIDTH: f32 = 5.0;
+const SCROLLBAR_GRAB: f32 = 10.0;
+const SCROLLBAR_MIN_THUMB: f32 = 24.0;
+
+/// Top and height of the scrollbar thumb in a track `height` tall; `None` without scrollback.
+fn scrollbar_thumb(history: usize, rows: u16, offset: usize, height: f32) -> Option<(f32, f32)> {
+    if history == 0 {
+        return None;
+    }
+    let rows = f32::from(rows);
+    let thumb = (height * rows / (rows + history as f32))
+        .max(SCROLLBAR_MIN_THUMB)
+        .min(height);
+    let back = offset.min(history) as f32 / history as f32;
+    Some(((height - thumb) * (1.0 - back), thumb))
+}
+
+/// The history offset that puts the top of the thumb at `top`.
+fn scrollbar_offset(history: usize, top: f32, thumb: f32, height: f32) -> usize {
+    let travel = height - thumb;
+    if travel <= 0.0 {
+        return 0;
+    }
+    ((1.0 - (top / travel).clamp(0.0, 1.0)) * history as f32).round() as usize
 }
 
 const MULTI_CLICK_MS: u128 = 400;
@@ -333,6 +368,7 @@ impl<'a, Message: 'a> TerminalView<'a, Message> {
         let text = TextLayer {
             cache: self.cache,
             metrics: self.metrics,
+            snapshot: self.snapshot,
         };
         let grid = canvas::Canvas::new(self)
             .width(Length::Fill)
@@ -348,6 +384,7 @@ impl<'a, Message: 'a> TerminalView<'a, Message> {
 struct TextLayer<'a> {
     cache: &'a GridCache,
     metrics: Metrics,
+    snapshot: &'a Snapshot,
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for TextLayer<'_> {
@@ -428,6 +465,29 @@ impl<Message> Widget<Message, Theme, Renderer> for TextLayer<'_> {
                     clip,
                 );
             }
+        }
+        // The scrollbar lies over the text, so it is drawn by this layer and not by the canvas below.
+        let snap = self.snapshot;
+        if let Some((top, height)) =
+            scrollbar_thumb(snap.history, snap.rows, snap.display_offset, bounds.height)
+        {
+            let thumb = Rectangle::new(
+                Point::new(bounds.x + bounds.width - SCROLLBAR_WIDTH, bounds.y + top),
+                Size::new(SCROLLBAR_WIDTH, height),
+            );
+            renderer.with_layer(visible, |renderer| {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: thumb,
+                        border: iced::border::rounded(SCROLLBAR_WIDTH / 2.0),
+                        ..renderer::Quad::default()
+                    },
+                    Color {
+                        a: 0.45,
+                        ..color(snap.cursor_color)
+                    },
+                );
+            });
         }
     }
 }
@@ -540,6 +600,47 @@ impl<Message> TerminalView<'_, Message> {
         Some(canvas::Action::request_redraw())
     }
 
+    /// Pressing and dragging the scrollbar.
+    fn scrollbar_event(
+        &self,
+        state: &mut Interaction,
+        ev: &mouse::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<ViewAction> {
+        if let mouse::Event::ButtonReleased(mouse::Button::Left) = ev {
+            state.scrollbar = None;
+            return None;
+        }
+        let snap = self.snapshot;
+        let (top, thumb) =
+            scrollbar_thumb(snap.history, snap.rows, snap.display_offset, bounds.height)?;
+        let at = cursor.position()?;
+        let y = at.y - bounds.y;
+        let held = match ev {
+            mouse::Event::ButtonPressed(mouse::Button::Left)
+                if cursor.is_over(bounds) && at.x >= bounds.x + bounds.width - SCROLLBAR_GRAB =>
+            {
+                // A press beside the thumb brings its middle to the pointer.
+                let held = if (top..=top + thumb).contains(&y) {
+                    y - top
+                } else {
+                    thumb / 2.0
+                };
+                state.scrollbar = Some(held);
+                held
+            }
+            mouse::Event::CursorMoved { .. } => state.scrollbar?,
+            _ => return None,
+        };
+        Some(ViewAction::ScrollTo(scrollbar_offset(
+            snap.history,
+            y - held,
+            thumb,
+            bounds.height,
+        )))
+    }
+
     /// Grid cell under the cursor, clamped to the grid.
     fn cell_at(&self, bounds: Rectangle, cursor: mouse::Cursor) -> Option<(u16, u16)> {
         let p = cursor.position()?;
@@ -571,6 +672,26 @@ impl<Message> canvas::Program<Message> for TerminalView<'_, Message> {
         };
         let publish =
             |a: ViewAction| Some(canvas::Action::publish((self.on_action)(a)).and_capture());
+        if let Some(action) = self.scrollbar_event(state, ev, bounds, cursor) {
+            return publish(action);
+        }
+        // Right click copies. A program that asked for the mouse keeps it unless something is selected here.
+        match ev {
+            mouse::Event::ButtonPressed(mouse::Button::Right)
+                if cursor.is_over(bounds)
+                    && (self.snapshot.mouse == mahzenterm_term::MouseLevel::Off
+                        || state.shift
+                        || self.snapshot.cells.iter().any(|c| c.selected)) =>
+            {
+                state.copied = true;
+                return publish(ViewAction::Copy);
+            }
+            mouse::Event::ButtonReleased(mouse::Button::Right) if state.copied => {
+                state.copied = false;
+                return None;
+            }
+            _ => {}
+        }
         // A program that asked for the mouse gets it (unless Shift is held, the usual way to select anyway).
         if self.snapshot.mouse != mahzenterm_term::MouseLevel::Off && !state.shift {
             use mahzenterm_term::MouseKind;
@@ -877,6 +998,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_scrollbar_thumb_follows_the_offset_and_maps_back() {
+        assert_eq!(scrollbar_thumb(0, 10, 0, 100.0), None);
+        assert_eq!(scrollbar_thumb(10, 10, 0, 100.0), Some((50.0, 50.0)));
+        assert_eq!(scrollbar_thumb(10, 10, 10, 100.0), Some((0.0, 50.0)));
+        let (_, thumb) = scrollbar_thumb(100_000, 10, 0, 100.0).expect("history");
+        assert_eq!(thumb, SCROLLBAR_MIN_THUMB);
+        assert_eq!(scrollbar_offset(10, 50.0, 50.0, 100.0), 0);
+        assert_eq!(scrollbar_offset(10, -5.0, 50.0, 100.0), 10);
+        assert_eq!(scrollbar_offset(10, 25.0, 50.0, 100.0), 5);
+    }
+
+    #[test]
     fn grid_is_whole_cells_and_never_zero() {
         let m = Metrics {
             font_size: 10.0,
@@ -915,6 +1048,7 @@ mod tests {
             bg: Rgb(0, 0, 0),
             cursor_color: Rgb(255, 255, 255),
             display_offset: 0,
+            history: 0,
             links: Vec::new(),
             images: Vec::new(),
             mouse: Default::default(),
@@ -1026,6 +1160,7 @@ mod tests {
             bg: Rgb(0, 0, 0),
             cursor_color: FG,
             display_offset: 0,
+            history: 0,
             links: Vec::new(),
             images: Vec::new(),
             mouse: Default::default(),

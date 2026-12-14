@@ -163,6 +163,17 @@ impl Shell {
         }
     }
 
+    /// A file dragged onto a window: type its quoted path into that window's terminal.
+    pub(super) fn drop_file(&mut self, id: window::Id, path: &std::path::Path) {
+        let key = self
+            .detached
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| self.focused_key());
+        let text = mahzenterm_platform::quote_path(path).map(|p| format!("{p} "));
+        self.paste_to(key, text);
+    }
+
     /// The content of a detached pane's window.
     pub(super) fn detached_view(&self, id: window::Id) -> Element<'_, Message> {
         let t = self.tokens;
