@@ -15,7 +15,7 @@ use iced::{
     alignment, font, Color, Element, Font, Length, Pixels, Point, Rectangle, Renderer, Size, Theme,
 };
 use mahzenterm_term::session::{CursorShapeKind, LinkSpan, Mark};
-use mahzenterm_term::{Rgb, Snapshot};
+use mahzenterm_term::{Rgb, Snapshot, Underline};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -99,8 +99,14 @@ fn color(c: Rgb) -> Color {
 /// User interaction reported by the widget, in grid coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewAction {
-    /// Positive scrolls back in history.
+    /// The wheel turned by this many lines; positive goes back in history.
     Scroll(i32),
+    /// The wheel turned over a program that asked for mouse reports, by this many lines (positive is up).
+    Wheel {
+        lines: i32,
+        col: u16,
+        row: u16,
+    },
     /// Left button pressed; `clicks` is 1, 2 or 3 for single/double/triple click.
     Press {
         col: u16,
@@ -108,6 +114,13 @@ pub enum ViewAction {
         clicks: u8,
     },
     Drag {
+        col: u16,
+        row: u16,
+    },
+    /// The pointer is held above or below the pane while selecting: scroll by this many lines (positive is up) and
+    /// select up to this cell.
+    DragScroll {
+        lines: i32,
         col: u16,
         row: u16,
     },
@@ -148,6 +161,52 @@ pub struct Interaction {
     scrollbar: Option<f32>,
     /// The right button was used to copy: the program must not see it being released.
     copied: bool,
+    /// Part of a line the wheel has turned so far: a trackpad reports a few pixels at a time.
+    wheel: f32,
+    /// The cell last reported while the pointer moved; moving inside it is not news.
+    last_cell: Option<(u16, u16)>,
+    /// Lines to scroll per step while a selection is dragged past the top (positive) or bottom edge.
+    edge: i32,
+    /// When the next such step is due.
+    next_step: Option<std::time::Instant>,
+}
+
+/// Time between two scroll steps of a selection held past an edge.
+const EDGE_STEP: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// Lines per step for a pointer at `y` in a pane `height` tall: none inside, more the further out.
+fn edge_speed(y: f32, height: f32, line: f32) -> i32 {
+    let out = if y < 0.0 {
+        -y
+    } else if y > height {
+        height - y
+    } else {
+        return 0;
+    };
+    let lines = (out.abs() / line).ceil().clamp(1.0, 8.0) as i32;
+    if out > 0.0 {
+        lines
+    } else {
+        -lines
+    }
+}
+
+impl Interaction {
+    /// Add a wheel movement of `lines`; returns the whole lines to move by now and keeps the rest.
+    fn turn_wheel(&mut self, lines: f32) -> i32 {
+        if self.wheel * lines < 0.0 {
+            self.wheel = 0.0; // the other way: do not first undo the rest
+        }
+        self.wheel += lines;
+        let whole = self.wheel.trunc();
+        self.wheel -= whole;
+        whole as i32
+    }
+
+    /// Whether the pointer is in another cell than at the last call.
+    fn entered(&mut self, cell: (u16, u16)) -> bool {
+        self.last_cell.replace(cell) != Some(cell)
+    }
 }
 
 /// Width of the drawn scrollbar and of the strip at the right edge that grabs it.
@@ -233,7 +292,7 @@ fn row_texts(snap: &Snapshot, row: u16, cursor: Option<(u16, CursorShapeKind)>) 
         {
             texts.push(RowText {
                 col,
-                content: under.ch.to_string(),
+                content: with_marks(under),
                 fg: snap.bg,
                 bold: under.flags.bold,
                 italic: false,
@@ -243,10 +302,19 @@ fn row_texts(snap: &Snapshot, row: u16, cursor: Option<(u16, CursorShapeKind)>) 
     texts
 }
 
+/// The character of a cell with its combining marks.
+fn with_marks(cell: &mahzenterm_term::Cell) -> String {
+    std::iter::once(cell.ch)
+        .chain(cell.marks.into_iter().filter(|&m| m != '\0'))
+        .collect()
+}
+
 #[derive(Debug, Default)]
 struct Grid {
     style: Option<Style>,
     rows: Vec<Row>,
+    /// All rows in one piece, for [`TerminalView::whole_frames`].
+    all: Cache,
     images: Cache,
     placed: Vec<(u64, u16, i32, u16, u16)>,
 }
@@ -257,6 +325,7 @@ impl Grid {
         if self.style != Some(style) {
             self.style = Some(style);
             self.images.clear();
+            self.all.clear();
             self.rows.clear();
         }
         self.rows.resize_with(usize::from(snap.rows), Row::default);
@@ -281,6 +350,9 @@ impl Grid {
                 row.cache.clear();
                 changed.push(y);
             }
+        }
+        if !changed.is_empty() {
+            self.all.clear();
         }
         let placed = snap
             .images
@@ -311,6 +383,7 @@ pub struct TerminalView<'a, Message> {
     cache: &'a GridCache,
     metrics: Metrics,
     focused: bool,
+    whole_frames: bool,
     selection: Rgb,
     found: Rgb,
     current: Rgb,
@@ -330,6 +403,7 @@ impl<'a, Message: 'a> TerminalView<'a, Message> {
             cache,
             metrics,
             focused: true,
+            whole_frames: false,
             selection: SELECTION_BG,
             found: Rgb(0x5c, 0x4a, 0x1a),
             current: Rgb(0xf6, 0xc7, 0x6b),
@@ -360,6 +434,14 @@ impl<'a, Message: 'a> TerminalView<'a, Message> {
     #[must_use]
     pub fn focused(mut self, focused: bool) -> Self {
         self.focused = focused;
+        self
+    }
+
+    /// Whether the system repaints the whole window for every frame. Then nothing is gained by keeping rows apart, and
+    /// it costs a lot: the CPU renderer fills a mask of the size of the window twice for every separate piece.
+    #[must_use]
+    pub fn whole_frames(mut self, whole: bool) -> Self {
+        self.whole_frames = whole;
         self
     }
 
@@ -502,8 +584,36 @@ pub struct Run {
     pub fg: Rgb,
     pub bold: bool,
     pub italic: bool,
-    pub underline: bool,
+    pub underline: Underline,
+    pub underline_color: Option<Rgb>,
     pub strike: bool,
+}
+
+/// The one pixel high marks that make up an underline `width` long: distance from its start, height above the bottom of
+/// the cell, and length.
+fn underline_marks(style: Underline, width: f32, cell: f32) -> Vec<(f32, f32, f32)> {
+    let every = |step: f32, length: f32| {
+        let count = (width / step).ceil().max(0.0) as u16;
+        (0..count)
+            .map(|i| {
+                let at = f32::from(i) * step;
+                (at, 2.0, length.min(width - at))
+            })
+            .collect()
+    };
+    match style {
+        Underline::None => Vec::new(),
+        Underline::Single => vec![(0.0, 2.0, width)],
+        Underline::Double => vec![(0.0, 1.0, width), (0.0, 3.0, width)],
+        Underline::Dotted => every(3.0, 1.0),
+        Underline::Dashed => every(cell / 2.0, (cell / 4.0).max(1.0)),
+        Underline::Curly => (0..width.max(0.0) as u16)
+            .map(|px| {
+                let phase = f32::from(px) / cell * std::f32::consts::TAU;
+                (f32::from(px), 2.0 + phase.sin().round(), 1.0)
+            })
+            .collect(),
+    }
 }
 
 /// Split one row into font-drawn text runs and cells drawn by the built-in glyph renderer.
@@ -540,12 +650,29 @@ pub fn split_row(snap: &Snapshot, row: u16) -> (Vec<Run>, Vec<(u16, char, Rgb)>)
             continue;
         }
         let f = c.flags;
+        if c.marks[0] != '\0' {
+            // A run of its own: its text has more characters than cells.
+            flush(&mut cur, &mut runs);
+            runs.push(Run {
+                col,
+                cells: if f.wide { 2 } else { 1 },
+                text: with_marks(c),
+                fg,
+                bold: f.bold,
+                italic: f.italic,
+                underline: f.underline,
+                underline_color: c.underline_color,
+                strike: f.strike,
+            });
+            continue;
+        }
         let same = cur.as_ref().is_some_and(|r| {
             !f.wide
                 && r.fg == fg
                 && r.bold == f.bold
                 && r.italic == f.italic
                 && r.underline == f.underline
+                && r.underline_color == c.underline_color
                 && r.strike == f.strike
         });
         if f.wide || !same {
@@ -561,6 +688,7 @@ pub fn split_row(snap: &Snapshot, row: u16) -> (Vec<Run>, Vec<(u16, char, Rgb)>)
                 bold: f.bold,
                 italic: f.italic,
                 underline: f.underline,
+                underline_color: c.underline_color,
                 strike: f.strike,
             });
         }
@@ -598,6 +726,35 @@ impl<Message> TerminalView<'_, Message> {
         }
         state.hover = now;
         Some(canvas::Action::request_redraw())
+    }
+
+    /// The next scroll step of a selection held past an edge, when it is due.
+    fn edge_step(
+        &self,
+        state: &mut Interaction,
+        now: std::time::Instant,
+    ) -> Option<canvas::Action<Message>> {
+        let due = state.next_step.filter(|_| state.dragging)?;
+        if now < due {
+            return Some(canvas::Action::request_redraw_at(due));
+        }
+        let snap = self.snapshot;
+        let up = state.edge > 0;
+        if state.edge == 0 || (!up && snap.display_offset == 0) || snap.history == 0 {
+            state.next_step = None; // nothing more that way; moving the pointer starts again
+            return None;
+        }
+        state.next_step = Some(now + EDGE_STEP);
+        let col = state.last_cell.map_or(0, |(col, _)| col);
+        let row = if up { 0 } else { snap.rows.saturating_sub(1) };
+        // The message brings a new view, and drawing that asks for the step after this one.
+        Some(canvas::Action::publish((self.on_action)(
+            ViewAction::DragScroll {
+                lines: state.edge,
+                col,
+                row,
+            },
+        )))
     }
 
     /// Pressing and dragging the scrollbar.
@@ -667,6 +824,9 @@ impl<Message> canvas::Program<Message> for TerminalView<'_, Message> {
             state.shift = m.shift();
             return self.refresh_hover(state, bounds, cursor);
         }
+        if let iced::Event::Window(iced::window::Event::RedrawRequested(now)) = event {
+            return self.edge_step(state, *now);
+        }
         let iced::Event::Mouse(ev) = event else {
             return None;
         };
@@ -701,21 +861,19 @@ impl<Message> canvas::Program<Message> for TerminalView<'_, Message> {
             };
             match ev {
                 mouse::Event::WheelScrolled { delta } if cursor.is_over(bounds) => {
-                    let y = match *delta {
-                        mouse::ScrollDelta::Lines { y, .. }
-                        | mouse::ScrollDelta::Pixels { y, .. } => y,
-                    };
-                    if y == 0.0 {
+                    let lines = state.turn_wheel(match *delta {
+                        mouse::ScrollDelta::Lines { y, .. } => y,
+                        mouse::ScrollDelta::Pixels { y, .. } => y / self.metrics.cell_height,
+                    });
+                    if lines == 0 {
                         return None;
                     }
-                    return report(if y > 0.0 {
-                        MouseKind::WheelUp
-                    } else {
-                        MouseKind::WheelDown
-                    });
+                    let (col, row) = self.cell_at(bounds, cursor)?;
+                    return publish(ViewAction::Wheel { lines, col, row });
                 }
                 mouse::Event::ButtonPressed(mouse::Button::Left) if cursor.is_over(bounds) => {
                     state.dragging = true;
+                    state.last_cell = self.cell_at(bounds, cursor);
                     return report(MouseKind::Press);
                 }
                 mouse::Event::ButtonPressed(mouse::Button::Right) if cursor.is_over(bounds) => {
@@ -731,12 +889,18 @@ impl<Message> canvas::Program<Message> for TerminalView<'_, Message> {
                     return report(MouseKind::ReleaseMiddle);
                 }
                 mouse::Event::CursorMoved { .. } if state.dragging => {
+                    if !state.entered(self.cell_at(bounds, cursor)?) {
+                        return None;
+                    }
                     return report(MouseKind::Drag);
                 }
                 mouse::Event::CursorMoved { .. }
                     if self.snapshot.mouse == mahzenterm_term::MouseLevel::Motion
                         && cursor.is_over(bounds) =>
                 {
+                    if !state.entered(self.cell_at(bounds, cursor)?) {
+                        return None;
+                    }
                     return report(MouseKind::Move);
                 }
                 mouse::Event::ButtonReleased(mouse::Button::Left) if state.dragging => {
@@ -748,12 +912,10 @@ impl<Message> canvas::Program<Message> for TerminalView<'_, Message> {
         }
         match ev {
             mouse::Event::WheelScrolled { delta } if cursor.is_over(bounds) => {
-                let lines = match *delta {
-                    mouse::ScrollDelta::Lines { y, .. } => (y * 3.0).round() as i32,
-                    mouse::ScrollDelta::Pixels { y, .. } => {
-                        (y / self.metrics.cell_height).round() as i32
-                    }
-                };
+                let lines = state.turn_wheel(match *delta {
+                    mouse::ScrollDelta::Lines { y, .. } => y * 3.0,
+                    mouse::ScrollDelta::Pixels { y, .. } => y / self.metrics.cell_height,
+                });
                 (lines != 0)
                     .then(|| publish(ViewAction::Scroll(lines)))
                     .flatten()
@@ -780,16 +942,33 @@ impl<Message> canvas::Program<Message> for TerminalView<'_, Message> {
                     _ => 1,
                 };
                 state.last_click = Some((now, col, row, clicks));
+                state.last_cell = Some((col, row));
                 state.dragging = true;
                 publish(ViewAction::Press { col, row, clicks })
             }
             mouse::Event::CursorMoved { .. } if state.dragging => {
+                let y = cursor.position()?.y - bounds.y;
+                state.edge = edge_speed(y, bounds.height, self.metrics.cell_height);
+                if state.edge == 0 {
+                    state.next_step = None;
+                } else if state.next_step.is_none() {
+                    // The steps go on while the pointer rests there: each redraw asks for the next one.
+                    let now = std::time::Instant::now();
+                    state.next_step = Some(now);
+                    state.last_cell = self.cell_at(bounds, cursor);
+                    return Some(canvas::Action::request_redraw_at(now));
+                }
                 let (col, row) = self.cell_at(bounds, cursor)?;
+                if !state.entered((col, row)) {
+                    return None;
+                }
                 publish(ViewAction::Drag { col, row })
             }
             mouse::Event::CursorMoved { .. } => self.refresh_hover(state, bounds, cursor),
             mouse::Event::ButtonReleased(mouse::Button::Left) if state.dragging => {
                 state.dragging = false;
+                state.edge = 0;
+                state.next_step = None;
                 publish(ViewAction::Release)
             }
             _ => None,
@@ -838,7 +1017,8 @@ impl<Message> canvas::Program<Message> for TerminalView<'_, Message> {
 }
 
 impl<Message> TerminalView<'_, Message> {
-    /// One layer per row, then images (whoever holds the view provides the background); unchanged ones come straight from the cache.
+    /// One layer per row (or one for all of them, see [`TerminalView::whole_frames`]), then images (whoever holds the
+    /// view provides the background); unchanged ones come straight from the cache.
     fn grid_layers(&self, renderer: &Renderer, size: Size) -> Vec<Geometry> {
         let snap = self.snapshot;
         let m = self.metrics;
@@ -855,7 +1035,19 @@ impl<Message> TerminalView<'_, Message> {
         };
         grid.sync(snap, style, self.focused);
         let mut layers = Vec::with_capacity(grid.rows.len() + 3);
-        for (y, row) in (0u16..).zip(&grid.rows) {
+        if self.whole_frames {
+            layers.push(grid.all.draw(renderer, size, |frame| {
+                for y in 0..snap.rows {
+                    self.paint_row(frame, y);
+                }
+            }));
+        }
+        let apart = if self.whole_frames {
+            0
+        } else {
+            grid.rows.len()
+        };
+        for (y, row) in (0u16..).zip(&grid.rows[..apart]) {
             let area = Rectangle::new(
                 Point::new(0.0, f32::from(y) * m.cell_height),
                 Size::new(size.width, m.cell_height),
@@ -864,9 +1056,11 @@ impl<Message> TerminalView<'_, Message> {
                 self.paint_row(frame, y);
             }));
         }
-        layers.push(grid.images.draw(renderer, size, |frame| {
-            self.paint_images(frame);
-        }));
+        if !snap.images.is_empty() {
+            layers.push(grid.images.draw(renderer, size, |frame| {
+                self.paint_images(frame);
+            }));
+        }
         layers
     }
 
@@ -900,15 +1094,21 @@ impl<Message> TerminalView<'_, Message> {
             }
 
             let (runs, builtin) = split_row(snap, row);
-            for run in runs.iter().filter(|r| r.underline || r.strike) {
+            for run in &runs {
                 let x = f32::from(run.col) * m.cell_width;
                 let w = f32::from(run.cells) * m.cell_width;
-                let ly = if run.strike {
-                    y + (m.cell_height / 2.0).floor()
-                } else {
-                    y + m.cell_height - 2.0
-                };
-                frame.fill_rectangle(Point::new(x, ly), Size::new(w, 1.0), color(run.fg));
+                if run.strike {
+                    let middle = y + (m.cell_height / 2.0).floor();
+                    frame.fill_rectangle(Point::new(x, middle), Size::new(w, 1.0), color(run.fg));
+                }
+                let ink = color(run.underline_color.unwrap_or(run.fg));
+                for (dx, up, length) in underline_marks(run.underline, w, m.cell_width) {
+                    frame.fill_rectangle(
+                        Point::new(x + dx, y + m.cell_height - up),
+                        Size::new(length, 1.0),
+                        ink,
+                    );
+                }
             }
             for (col, ch, fg) in builtin {
                 let ox = f32::from(col) * m.cell_width;
@@ -1030,6 +1230,8 @@ mod tests {
     fn cell(ch: char, fg: Rgb, flags: CellFlags) -> Cell {
         Cell {
             ch,
+            marks: ['\0'; 2],
+            underline_color: None,
             fg,
             bg: Rgb(0, 0, 0),
             flags,
@@ -1094,7 +1296,7 @@ mod tests {
     #[test]
     fn underline_and_strike_changes_split_runs_so_lines_stay_short() {
         let u = CellFlags {
-            underline: true,
+            underline: Underline::Curly,
             ..CellFlags::default()
         };
         let mut c = plain("ab  cd");
@@ -1103,13 +1305,16 @@ mod tests {
         c[4] = cell('c', FG, u);
         c[5] = cell('d', FG, u);
         let (runs, _) = split_row(&snap(c), 0);
-        let under: Vec<_> = runs.iter().filter(|r| r.underline).collect();
+        let under: Vec<_> = runs
+            .iter()
+            .filter(|r| r.underline == Underline::Curly)
+            .collect();
         assert_eq!(under.len(), 1);
         assert_eq!(
             (under[0].col, under[0].cells, under[0].text.as_str()),
             (4, 2, "cd")
         );
-        assert!(!runs[0].underline && runs[0].text == "ab");
+        assert!(runs[0].underline == Underline::None && runs[0].text == "ab");
     }
 
     #[test]
@@ -1131,6 +1336,64 @@ mod tests {
             (1, 2, "日")
         );
         assert_eq!((runs[2].col, runs[2].text.as_str()), (3, "b"));
+    }
+
+    #[test]
+    fn a_character_with_combining_marks_keeps_the_text_after_it_in_place() {
+        let mut c = plain("asb");
+        c[1].marks[0] = '\u{327}';
+        let (runs, _) = split_row(&snap(c), 0);
+        assert_eq!(
+            runs.iter()
+                .map(|r| (r.col, r.cells, r.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, 1, "a"), (1, 1, "s\u{327}"), (2, 1, "b")]
+        );
+    }
+
+    #[test]
+    fn small_wheel_movements_add_up_to_lines() {
+        let mut state = Interaction::default();
+        let moved: Vec<i32> = (0..5).map(|_| state.turn_wheel(0.25)).collect();
+        assert_eq!(moved, [0, 0, 0, 1, 0]);
+        assert_eq!(state.turn_wheel(-1.0), -1, "the other way starts afresh");
+        assert_eq!(state.turn_wheel(3.0), 3);
+    }
+
+    #[test]
+    fn underlines_stay_inside_their_run() {
+        for style in [
+            Underline::Single,
+            Underline::Double,
+            Underline::Curly,
+            Underline::Dotted,
+            Underline::Dashed,
+        ] {
+            let marks = underline_marks(style, 27.0, 9.0);
+            assert!(!marks.is_empty());
+            for (at, up, length) in marks {
+                assert!(at + length <= 27.0 && length > 0.0, "{style:?}");
+                assert!((1.0..=3.0).contains(&up), "{style:?}");
+            }
+        }
+        assert!(underline_marks(Underline::None, 27.0, 9.0).is_empty());
+    }
+
+    #[test]
+    fn a_selection_held_past_an_edge_scrolls_faster_further_out() {
+        assert_eq!(edge_speed(50.0, 100.0, 10.0), 0);
+        assert_eq!(edge_speed(-1.0, 100.0, 10.0), 1);
+        assert_eq!(edge_speed(-35.0, 100.0, 10.0), 4);
+        assert_eq!(edge_speed(101.0, 100.0, 10.0), -1);
+        assert_eq!(edge_speed(900.0, 100.0, 10.0), -8);
+    }
+
+    #[test]
+    fn moving_inside_a_cell_is_not_reported() {
+        let mut state = Interaction::default();
+        assert!(state.entered((1, 1)));
+        assert!(!state.entered((1, 1)));
+        assert!(state.entered((2, 1)));
     }
 
     #[test]

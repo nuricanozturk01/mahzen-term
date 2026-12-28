@@ -1,5 +1,7 @@
 //! OS abstraction: PTY, shell detection, directories, clipboard.
 
+#[cfg(target_os = "macos")]
+mod alloc;
 pub mod console;
 pub mod net;
 pub mod notify;
@@ -7,6 +9,7 @@ pub mod proc;
 pub mod sysstats;
 pub mod trash;
 pub mod watch;
+pub mod window;
 pub use sysstats::{shell_command, Sampler, Stats};
 
 use thiserror::Error;
@@ -67,6 +70,72 @@ pub fn default_shell() -> String {
                 .is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join(name).is_file()))
         },
     )
+}
+
+/// Shells that take `-l` to start as a login shell.
+const LOGIN_SHELLS: &[&str] = &["zsh", "bash", "fish", "ksh", "sh"];
+
+/// Arguments that make `shell` start the way terminals on this system start it. On macOS that is as a login shell: a
+/// program started from Finder has almost no environment, and `~/.zprofile` and `/etc/zprofile` (Homebrew, `path_helper`)
+/// are where the user's `PATH` comes from. Elsewhere the session already has it.
+pub fn login_shell_args(shell: &str) -> Vec<String> {
+    login_shell_args_for(shell, is_macos())
+}
+
+fn login_shell_args_for(shell: &str, macos: bool) -> Vec<String> {
+    let name = shell.rsplit('/').next().unwrap_or(shell);
+    if macos && LOGIN_SHELLS.contains(&name) {
+        vec!["-l".to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// The locale to give programs when the environment names none, as happens to an application started from Finder.
+/// Without one, shells treat every byte as a character and misplace the cursor after a prompt with `❯` or `ş` in it.
+/// `None` when the user has a locale, whatever it is, and on Windows.
+pub fn missing_locale() -> Option<String> {
+    let has = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    if cfg!(windows) || ["LC_ALL", "LC_CTYPE", "LANG"].into_iter().any(has) {
+        return None;
+    }
+    static LOCALE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    Some(
+        LOCALE
+            .get_or_init(|| {
+                locale_for(system_region().as_deref(), |name| {
+                    std::path::Path::new("/usr/share/locale")
+                        .join(name)
+                        .is_dir()
+                })
+            })
+            .clone(),
+    )
+}
+
+/// The region chosen in the system settings (`tr_TR`), where the system has one.
+fn system_region() -> Option<String> {
+    if !is_macos() {
+        return None;
+    }
+    let out = std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "-g", "AppleLocale"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8(out.stdout).ok()
+}
+
+/// The UTF-8 locale of `region` (`tr_TR`, maybe with an `@calendar` or script part) when it is installed, else one that
+/// is there on every system of its kind.
+fn locale_for(region: Option<&str>, installed: impl Fn(&str) -> bool) -> String {
+    let fallback = if is_macos() { "en_US.UTF-8" } else { "C.UTF-8" };
+    region
+        .map(|r| r.split('@').next().unwrap_or(r).trim())
+        .filter(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .map(|r| format!("{r}.UTF-8"))
+        .filter(|name| installed(name))
+        .unwrap_or_else(|| fallback.to_owned())
 }
 
 /// True on macOS, where applications are used with the Command key.
@@ -253,13 +322,26 @@ pub fn path_with_installed_tools() -> std::ffi::OsString {
 }
 
 /// Current working directory of another process, when the OS lets us read it.
-/// Linux reads `/proc/<pid>/cwd`; other platforms return `None` until implemented (callers fall back to the default).
+/// Linux reads `/proc/<pid>/cwd`, macOS asks the kernel; on Windows it is `None` (callers fall back to the default).
 pub fn process_cwd(pid: u32) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "linux")]
     {
         std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let pid = Pid::from_u32(pid);
+        let mut system = System::new().ok()?;
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            false,
+            ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always),
+        );
+        let cwd = system.process(pid)?.cwd()?;
+        (!cwd.as_os_str().is_empty()).then(|| cwd.to_path_buf())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         None
@@ -411,9 +493,28 @@ mod tests {
         assert_eq!(config_dir_with(|_| None), None);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn own_cwd_is_readable_via_proc() {
+    fn shells_start_as_login_shells_on_macos_only() {
+        assert_eq!(login_shell_args_for("/bin/zsh", true), ["-l"]);
+        assert_eq!(login_shell_args_for("/opt/homebrew/bin/fish", true), ["-l"]);
+        assert!(login_shell_args_for("/usr/bin/htop", true).is_empty());
+        assert!(login_shell_args_for("/bin/zsh", false).is_empty());
+    }
+
+    #[test]
+    fn the_locale_follows_the_region_when_it_is_installed() {
+        let some = |n: &str| n == "tr_TR.UTF-8";
+        assert_eq!(locale_for(Some("tr_TR\n"), some), "tr_TR.UTF-8");
+        assert_eq!(locale_for(Some("tr_TR@calendar=x"), some), "tr_TR.UTF-8");
+        let fallback = locale_for(None, some);
+        assert!(fallback.ends_with(".UTF-8"));
+        assert_eq!(locale_for(Some("en_TR"), some), fallback);
+        assert_eq!(locale_for(Some("../x"), |_| true), fallback);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn own_cwd_is_readable() {
         let ours = std::env::current_dir().unwrap();
         assert_eq!(process_cwd(std::process::id()), Some(ours));
         assert_eq!(process_cwd(u32::MAX), None);

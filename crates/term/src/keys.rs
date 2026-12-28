@@ -31,7 +31,7 @@ pub struct Mods {
 
 impl Mods {
     /// xterm modifier parameter (1 + shift + 2*alt + 4*ctrl); 1 means no modifiers.
-    fn param(self) -> u8 {
+    pub(crate) fn param(self) -> u8 {
         1 + u8::from(self.shift) + 2 * u8::from(self.alt) + 4 * u8::from(self.ctrl)
     }
     fn any(self) -> bool {

@@ -47,12 +47,18 @@ cannot be sent away: the key goes to that workspace instead and says so. A works
 |---|---|
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste (plain `Ctrl+C` goes to the program) |
 | `Ctrl+Shift+F` | Search the scrollback: `Enter`/`F3` next, `Shift+F3` previous, `Alt+R` regex, `Alt+W` whole word |
-| `Ctrl+Shift+Up` / `Down` | Previous / next prompt (needs shell integration) |
+| `Ctrl+Shift+Up` / `Down` | Previous / next prompt |
+| `Ctrl+Shift+Y` | Copy the output of the last command (while scrolled back: of the command at the top of the screen) |
+| `Ctrl+Shift+Z` | Fold that output into one line or show it again; a click on the folded line shows it too |
+| `Ctrl+Shift+R` | Run that command again |
+| `Shift+Enter` and other combinations | Reach programs that use the Kitty keyboard protocol (Neovim, Helix, fish 4) |
+| Drag past the top or bottom edge | Keep selecting while the history scrolls |
 | `Ctrl+=` or `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Font larger / smaller / reset |
 | `Ctrl+click` (`Cmd+click` on a Mac) | Open the link or `file:line` under the pointer |
 | `Shift`+drag | Select text even while vim or tmux has the mouse |
 | Right click | Copy the selection (`Shift`+drag first while a program has the mouse) |
 | Drop a file on the window | Type its quoted path into the terminal |
+| Mouse wheel | Scrolls the history; in `less`, `man` and other full-screen programs it moves with the arrow keys |
 | Scrollbar (right edge) | Drag or click to move through the scrollback; full-screen programs scroll themselves |
 
 ## Workspace tools
@@ -118,6 +124,9 @@ Logins stay in the config folder (`tf web --private` for a throw-away profile).
 - The defaults use **Control** and **Option**; `Cmd` also works for the common ones: `Cmd+C/V` copy and paste, `Cmd+T` tab,
   `Cmd+W` pane, `Cmd+D` / `Cmd+Shift+D` split, `Cmd+1`…`9` tab, `Cmd+F` find, `Cmd+B` explorer, `Cmd+Shift+P` palette,
   `Cmd+=` `Cmd+-` `Cmd+0` font, `Cmd+Shift+N` new workspace, `Cmd+Q` quit. Links open with `Cmd+click`.
+- On the command line `Option+Left/Right` moves by word, `Cmd+Left/Right` goes to the start or end and `Cmd+Backspace` deletes
+  to the start. `Option` types the symbols of your layout (`@ # { } [ ] \ | ~`) and works as Alt for everything else.
+- Terminals start a login shell, like Terminal.app does, so `~/.zprofile` is read.
 - macOS takes `Ctrl+Space`, `Ctrl+Arrows`, `Ctrl+1`…`9` and `F11`: turn those off in *System Settings → Keyboard → Keyboard
   Shortcuts*, or use the alternative keys above. Function keys need `Fn` unless *Use F1, F2 etc. as standard function keys* is on.
 - Settings live in `~/Library/Application Support/mahzenterm`. Programs started from Finder find Homebrew tools by themselves.

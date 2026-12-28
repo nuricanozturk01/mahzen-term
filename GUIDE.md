@@ -151,7 +151,23 @@ notify_after = 30   # seconds a command must take to be announced; 0 turns it of
 
 ### Shell integration
 
-For History to know folder, exit status and duration, the shell has to mark its prompts. Add to `~/.zshrc`:
+zsh, bash and fish mark their prompts, commands and output by themselves in terminals MahzenTerm opens: nothing to set up, and
+your own startup files are not changed. This is what History and Jobs get folder, exit status and duration from, and what
+these work with:
+
+| Keys | Action |
+|---|---|
+| `Ctrl+Shift+Up` / `Down` | Previous / next prompt |
+| `Ctrl+Shift+Y` | Copy the output of the last command |
+| `Ctrl+Shift+Z` | Fold that output into one line, or show it again (a click on the line does too) |
+| `Ctrl+Shift+R` | Run the last command again |
+
+While you look back into the history they act on the command at the top of the screen instead of the last one.
+
+bash needs version 4.4 for everything but the prompt keys; the `/bin/bash` of macOS is older. `shell_integration = false`
+under `[terminal]` turns all of this off.
+
+A shell you start inside another one, or on another machine, is not marked. Add this to `~/.zshrc` there:
 
 ```sh
 preexec() { print -n '\e]133;C\a' }
@@ -159,14 +175,12 @@ precmd() { print -n "\e]133;D;$?\a\e]133;A\a" }
 PS1="$PS1%{$(print -n '\e]133;B\a')%}"
 ```
 
-or to `~/.bashrc`:
+or this to `~/.bashrc`:
 
 ```sh
 PS0='\e]133;C\a'
 PS1='\[\e]133;D;$?\a\e]133;A\a\]'"$PS1"'\[\e]133;B\a\]'
 ```
-
-If your prompt theme already defines `precmd` or `preexec`, add the `print` lines to those instead.
 
 ## Configure
 
@@ -177,6 +191,12 @@ keeps the last good settings and shows `file:line:col`. A project can add `<proj
 [appearance]
 theme = "mahzenterm-dark"
 reduced_motion = false           # true: no animation at all
+
+[terminal]
+scrollback = 10000               # history lines of terminals opened from now on
+shell_integration = true         # mark prompts and commands in zsh, bash and fish
+minimum_contrast = 3.0           # lift text that is hard to read on its background; 1 leaves colours alone, at most 21
+confirm_paste = true             # ask before pasting lines that the program would run at once
 
 [statusbar]
 right = ["kube", "profile", "cpu", "memory", "app", "clock", "theme"]   # "app": MahzenTerm with everything it started

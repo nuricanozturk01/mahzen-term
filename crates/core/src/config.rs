@@ -49,6 +49,12 @@ pub struct TerminalConfig {
     pub shell: Option<String>,
     /// Clipboard writes requested by programs (`ask`, `allow` or `deny`). Reading the clipboard is never allowed.
     pub osc52: Osc52Policy,
+    /// Let zsh, bash and fish mark their prompts and commands without any setup.
+    pub shell_integration: bool,
+    /// Lowest contrast between text and its background (1..=21, as in WCAG); 1 leaves colours alone.
+    pub minimum_contrast: f32,
+    /// Ask before pasting several lines into a program that would run them at once.
+    pub confirm_paste: bool,
 }
 
 impl Default for TerminalConfig {
@@ -58,6 +64,9 @@ impl Default for TerminalConfig {
             scrollback: 10_000,
             shell: None,
             osc52: Osc52Policy::Ask,
+            shell_integration: true,
+            minimum_contrast: 3.0,
+            confirm_paste: true,
         }
     }
 }
@@ -180,6 +189,12 @@ impl Config {
         }
         if self.terminal.scrollback > 1_000_000 {
             return bad("terminal.scrollback", "must be at most 1000000 lines");
+        }
+        if !(1.0..=21.0).contains(&self.terminal.minimum_contrast) {
+            return bad(
+                "terminal.minimum_contrast",
+                "must be between 1 (off) and 21",
+            );
         }
         if !(0.5..=3.0).contains(&self.appearance.ui_scale) {
             return bad("appearance.ui_scale", "must be between 0.5 and 3.0");

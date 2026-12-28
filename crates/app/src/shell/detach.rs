@@ -118,15 +118,23 @@ impl Shell {
 
     /// A key typed in a detached window goes to its shell (Ctrl+Shift+V pastes).
     pub(super) fn detached_key(&mut self, key: PaneKey, ev: &KeyEvent) -> Task<Message> {
+        if let KeyEvent::KeyReleased { physical_key, .. } = ev {
+            self.release_key(*physical_key);
+        }
         let KeyEvent::KeyPressed {
             key: k,
             modifiers,
             text,
+            physical_key,
+            repeat,
             ..
         } = ev
         else {
             return Task::none();
         };
+        if let Some(task) = self.paste_prompt_key(key, k) {
+            return task;
+        }
         if modifiers.control()
             && modifiers.shift()
             && matches!(k.as_ref(), iced::keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v"))
@@ -139,14 +147,16 @@ impl Shell {
                 .editor_key_for(key, k, *modifiers, text.as_deref())
                 .unwrap_or_else(Task::none);
         }
-        if let Some((tk, tm)) = super::to_term_key(k, text.as_deref(), *modifiers) {
+        if let Some(input) = super::key_input(k, text.as_deref(), *modifiers) {
+            self.send_key(key, input, *physical_key, *repeat);
+        } else if let Some(text) = crate::input::composed_text(text.as_deref(), *modifiers) {
             if let Some(session) = self
                 .runtimes
                 .get(&key)
                 .and_then(super::PaneRuntime::session)
             {
                 session.select_clear();
-                session.send_key(tk, tm);
+                session.send_text(text);
             }
         }
         Task::none()
@@ -159,7 +169,11 @@ impl Shell {
                 .get(&key)
                 .and_then(super::PaneRuntime::session),
         ) {
-            s.paste(&t);
+            if self.confirm_paste && s.paste_runs_commands(&t) {
+                self.paste_prompt = Some((key, t));
+            } else {
+                s.paste(&t);
+            }
         }
     }
 
@@ -201,6 +215,7 @@ impl Shell {
         let view = TerminalView::new(snapshot, &rt.cache, self.metrics, move |a| {
             Message::View(key, a)
         })
+        .whole_frames(mahzenterm_platform::window::repaints_whole_frames())
         .focused(true)
         .selection(self.theme.selection)
         .highlights(
@@ -209,6 +224,16 @@ impl Shell {
             rgb8(t.accent),
         )
         .into_element();
+        let asked = self.paste_prompt.as_ref().filter(|(k, _)| *k == key);
+        let view = iced::widget::Stack::new()
+            .push(view)
+            .push(asked.map(|(_, text)| {
+                container(super::paste_question(text, 420.0, t))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(iced::Alignment::Center)
+                    .align_y(iced::Alignment::End)
+            }));
         container(view)
             .width(Length::Fill)
             .height(Length::Fill)

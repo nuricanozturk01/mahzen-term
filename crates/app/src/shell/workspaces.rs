@@ -488,6 +488,7 @@ impl Shell {
                             default_shell: self.shell.as_deref(),
                             palette: self.theme.palette.clone(),
                             env: env.clone(),
+                            options: self.session_options,
                         },
                     );
                     self.runtimes.insert(key, rt);

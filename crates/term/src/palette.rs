@@ -21,6 +21,59 @@ impl Rgb {
     }
 }
 
+/// Relative luminance (WCAG), 0 for black to 1 for white.
+fn luminance(c: Rgb) -> f32 {
+    let f = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * f(c.0) + 0.7152 * f(c.1) + 0.0722 * f(c.2)
+}
+
+fn ratio(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Contrast ratio of two colours (WCAG), 1 to 21.
+pub fn contrast(a: Rgb, b: Rgb) -> f32 {
+    ratio(luminance(a), luminance(b))
+}
+
+/// `fg`, moved towards white or black just as far as it takes to reach the contrast `min` on `bg`. Text in the colour of
+/// its background is hidden on purpose and stays so.
+pub fn readable(fg: Rgb, bg: Rgb, min: f32) -> Rgb {
+    if fg == bg {
+        return fg;
+    }
+    let back = luminance(bg);
+    if ratio(luminance(fg), back) >= min {
+        return fg;
+    }
+    let target = if ratio(1.0, back) >= ratio(0.0, back) {
+        255.0
+    } else {
+        0.0
+    };
+    let mixed = |t: f32| {
+        let f = |v: u8| (f32::from(v) + (target - f32::from(v)) * t).round() as u8;
+        Rgb(f(fg.0), f(fg.1), f(fg.2))
+    };
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..7 {
+        let middle = (low + high) / 2.0;
+        if ratio(luminance(mixed(middle)), back) >= min {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    mixed(high)
+}
+
 /// Terminal color theme: default fg/bg/cursor and the 16 ANSI colors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Palette {
@@ -126,5 +179,18 @@ mod tests {
             p.resolve(Color::Spec(VteRgb { r: 1, g: 2, b: 3 }), &o),
             Rgb(1, 2, 3)
         );
+    }
+
+    #[test]
+    fn unreadable_text_is_lifted_just_enough_and_the_rest_is_left_alone() {
+        let (bg, red) = (Rgb(0x1e, 0x1e, 0x2e), Rgb(0x8b, 0, 0));
+        assert!(contrast(red, bg) < 2.0);
+        let lifted = readable(red, bg, 3.0);
+        assert!((3.0..3.4).contains(&contrast(lifted, bg)), "{lifted:?}");
+        assert!(lifted.0 > lifted.1, "still red");
+        assert_eq!(readable(Rgb(255, 255, 255), bg, 3.0), Rgb(255, 255, 255));
+        assert_eq!(readable(bg, bg, 3.0), bg);
+        let paper = Rgb(250, 250, 250);
+        assert!(contrast(readable(Rgb(255, 255, 0), paper, 4.5), paper) >= 4.5);
     }
 }

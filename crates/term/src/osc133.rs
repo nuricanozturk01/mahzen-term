@@ -7,14 +7,14 @@
 //! The same pass also picks up OSC 7 (`ESC ] 7 ; file://host/path`), the working directory report.
 
 /// One shell-integration mark.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mark {
     /// `A`: a new prompt starts.
     PromptStart,
     /// `B`: the prompt ended, the user types.
     PromptEnd,
-    /// `C`: command output starts.
-    OutputStart,
+    /// `C`: command output starts, with the command line when the shell sent it (`cmdline_url=`).
+    OutputStart(Option<String>),
     /// `D`: the command finished, with its exit status when the shell sent one.
     CommandDone(Option<i32>),
 }
@@ -152,7 +152,11 @@ fn parse(payload: &[u8]) -> Option<Mark> {
     match kind {
         b"A" => Some(Mark::PromptStart),
         b"B" => Some(Mark::PromptEnd),
-        b"C" => Some(Mark::OutputStart),
+        b"C" => Some(Mark::OutputStart(
+            args.split(|&b| b == b';')
+                .find_map(|a| a.strip_prefix(b"cmdline_url="))
+                .and_then(decode),
+        )),
         b"D" => {
             let code = std::str::from_utf8(args)
                 .ok()
@@ -219,7 +223,7 @@ mod tests {
     #[test]
     fn marks_split_across_reads_are_found() {
         let got = all(&[b"\x1b]13", b"3;", b"C\x07"]);
-        assert_eq!(got, vec![(2, Mark::OutputStart)]);
+        assert_eq!(got, vec![(2, Mark::OutputStart(None))]);
     }
 
     #[test]
@@ -239,6 +243,18 @@ mod tests {
         assert_eq!(
             all(&[b"\x1b]133;D;x\x07"]),
             vec![(10, Mark::CommandDone(None))]
+        );
+    }
+
+    #[test]
+    fn the_command_line_is_taken_from_the_mark() {
+        assert_eq!(
+            all(&[b"\x1b]133;C;cmdline_url=echo%20%C5%9F%3B\x07"])[0].1,
+            Mark::OutputStart(Some("echo ş;".into()))
+        );
+        assert_eq!(
+            all(&[b"\x1b]133;C;cmdline_url=%zz\x07"])[0].1,
+            Mark::OutputStart(None)
         );
     }
 }

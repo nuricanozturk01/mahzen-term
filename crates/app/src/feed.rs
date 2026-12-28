@@ -58,12 +58,12 @@ pub struct Plan {
     pub commands: Vec<(String, String, Duration)>,
 }
 
-/// How much slower command widgets poll while the app is in the background.
+/// How much slower command widgets and system stats poll while the app is in the background.
 const BACKGROUND_SLOWDOWN: u32 = 5;
 
 impl Plan {
-    /// The plan for an app nobody is typing in: command widgets (kubectl, docker, scripts) poll several times
-    /// slower and scrolling text stops redrawing. Clocks and system stats stay as they are: they are cheap.
+    /// The plan for an app nobody is typing in: command widgets (kubectl, docker, scripts)
+    /// and system stats poll several times slower and scrolling text stops redrawing. Clocks stay as they are.
     #[must_use]
     pub fn for_background(mut self, background: bool) -> Self {
         if !background {
@@ -72,6 +72,8 @@ impl Plan {
         for c in &mut self.commands {
             c.2 *= BACKGROUND_SLOWDOWN;
         }
+        // Each reading draws a whole frame.
+        self.stats = self.stats.map(|every| every * BACKGROUND_SLOWDOWN);
         if self.redraw.is_some_and(|d| d < CLOCK_TICK) {
             // Only the animation needs frames this often; the clock still needs one per tick.
             self.redraw = Some(CLOCK_TICK);
@@ -183,6 +185,15 @@ impl Feeder {
     }
 }
 
+/// The minute shown by a clock at `now`, and how long to wait before looking again: until it ends, and never longer than
+/// [`CLOCK_TICK`], because the machine may sleep in between.
+fn clock_step(now: Duration) -> (u64, Duration) {
+    let into =
+        Duration::from_secs(now.as_secs() % 60) + Duration::from_nanos(now.subsec_nanos().into());
+    let left = Duration::from_secs(60).saturating_sub(into);
+    (now.as_secs() / 60, left.min(CLOCK_TICK))
+}
+
 struct Job {
     next: Instant,
 }
@@ -196,6 +207,7 @@ fn run(rx: &mpsc::Receiver<Plan>, out: &UnboundedSender<Feed>) {
     let mut redraw_job = Job {
         next: Instant::now(),
     };
+    let mut shown_minute = None;
     let mut command_jobs: HashMap<String, Job> = HashMap::new();
     let busy: Arc<std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::default();
     loop {
@@ -246,10 +258,20 @@ fn run(rx: &mpsc::Receiver<Plan>, out: &UnboundedSender<Feed>) {
             stats_job.next = now + every;
         }
         if let Some(every) = plan.redraw.filter(|_| redraw_job.next <= now) {
-            if out.unbounded_send(Feed::Redraw).is_err() {
+            // A clock without seconds changes once a minute; a frame in between would show the same.
+            let (minute, wait) = clock_step(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default(),
+            );
+            let clock_only = every >= CLOCK_TICK;
+            if (!clock_only || shown_minute != Some(minute))
+                && out.unbounded_send(Feed::Redraw).is_err()
+            {
                 return;
             }
-            redraw_job.next = now + every;
+            shown_minute = Some(minute);
+            redraw_job.next = now + if clock_only { wait } else { every };
         }
         for (id, line, every) in &plan.commands {
             let Some(job) = command_jobs.get_mut(id) else {
@@ -313,6 +335,14 @@ fn first_line(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_clock_is_looked_at_when_its_minute_ends() {
+        let at = |ms| clock_step(Duration::from_millis(ms));
+        assert_eq!(at(120_000), (2, CLOCK_TICK));
+        assert_eq!(at(179_250), (2, Duration::from_millis(750)));
+        assert_eq!(at(180_000).0, 3);
+    }
+
+    #[test]
     fn a_background_app_polls_commands_slower_and_stops_animating() {
         let p = Plan {
             stats: Some(Duration::from_secs(2)),
@@ -327,8 +357,8 @@ mod tests {
         assert_eq!(p.clone().for_background(false), p);
         let b = p.for_background(true);
         assert_eq!(b.commands[0].2, Duration::from_secs(50));
+        assert_eq!(b.stats, Some(Duration::from_secs(10)));
         assert_eq!(b.redraw, Some(CLOCK_TICK));
-        assert_eq!(b.stats, Some(Duration::from_secs(2)));
     }
 
     use super::*;

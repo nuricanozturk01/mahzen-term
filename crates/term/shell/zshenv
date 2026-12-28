@@ -1,0 +1,41 @@
+# MahzenTerm shell integration for zsh. Turn off with `shell_integration = false` under [terminal].
+# zsh reads this file instead of ~/.zshenv; it puts ZDOTDIR back, so everything else loads as usual.
+if [[ -n "${MAHZENTERM_ZDOTDIR+x}" ]]; then
+  export ZDOTDIR="$MAHZENTERM_ZDOTDIR"
+  unset MAHZENTERM_ZDOTDIR
+else
+  unset ZDOTDIR
+fi
+{
+  if [[ -r "${ZDOTDIR-$HOME}/.zshenv" ]]; then
+    builtin source -- "${ZDOTDIR-$HOME}/.zshenv"
+  fi
+} always {
+  if [[ -o interactive ]]; then
+    _mahzenterm_precmd() {
+      local code=$?
+      # Prompt themes set PS1 in hooks of their own: run after them from the next prompt on.
+      if [[ "${precmd_functions[-1]}" != _mahzenterm_precmd ]]; then
+        precmd_functions=("${(@)precmd_functions:#_mahzenterm_precmd}" _mahzenterm_precmd)
+      fi
+      if [[ -n "${_mahzenterm_ran-}" ]]; then
+        builtin print -rn -- $'\e]133;D;'"$code"$'\a'
+        _mahzenterm_ran=
+      fi
+      builtin print -rn -- $'\e]133;A\a'
+      [[ "$PS1" == *'133;B'* ]] || PS1+=$'%{\e]133;B\a%}'
+    }
+    _mahzenterm_preexec() {
+      emulate -L zsh -o extended_glob -o no_multibyte
+      typeset -g _mahzenterm_ran=1
+      local mark=$'\e]133;C'
+      if (( ${#1} < 1200 )); then
+        mark+=";cmdline_url=${1//(#m)[^a-zA-Z0-9\/._~-]/%${(l:2::0:)$(( [##16] #MATCH ))}}"
+      fi
+      builtin print -rn -- "$mark"$'\a'
+    }
+    typeset -ga precmd_functions preexec_functions
+    precmd_functions+=(_mahzenterm_precmd)
+    preexec_functions+=(_mahzenterm_preexec)
+  fi
+}

@@ -28,7 +28,7 @@ use mahzenterm_ui_kit::{GridCache, Metrics, TerminalView, Theme, Themes, Tokens,
 use crate::chrome;
 use crate::commands::{self, id};
 use crate::feed::{self, Feed};
-use crate::input::to_term_key;
+use crate::input::key_input;
 use crate::layout;
 use crate::live;
 use crate::palette::{self, Outcome};
@@ -192,6 +192,12 @@ fn leaf(label: &str) -> &str {
     label.rsplit('/').find(|c| !c.is_empty()).unwrap_or(label)
 }
 
+/// Shown when a command needs the shell's prompt marks and there are none.
+const NO_PROMPTS: &str = "no prompt marks in this pane: they need zsh, bash or fish and `shell_integration = true` under [terminal] (see GUIDE.md)";
+
+/// Most wheel reports sent to a program for one movement.
+const MAX_WHEEL_REPORTS: u32 = 20;
+
 /// What a new pane needs besides its kind and size.
 struct SpawnCtx<'a> {
     /// `[terminal] shell` from the config.
@@ -199,6 +205,26 @@ struct SpawnCtx<'a> {
     palette: TermPalette,
     /// The active profile's environment.
     env: Vec<(String, String)>,
+    /// `[terminal]` options for the session itself.
+    options: SessionOptions,
+}
+
+/// The `[terminal]` settings a session is started with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SessionOptions {
+    scrollback: usize,
+    shell_integration: bool,
+    minimum_contrast: f32,
+}
+
+impl SessionOptions {
+    fn new(c: &mahzenterm_core::config::TerminalConfig) -> Self {
+        Self {
+            scrollback: c.scrollback as usize,
+            shell_integration: c.shell_integration,
+            minimum_contrast: c.minimum_contrast,
+        }
+    }
 }
 
 impl PaneRuntime {
@@ -214,6 +240,7 @@ impl PaneRuntime {
             default_shell,
             palette,
             env,
+            options,
         } = ctx;
         let (cwd, shell, args) = match kind {
             PaneKind::Terminal { cwd, shell, args } => (cwd.clone(), shell.clone(), args.clone()),
@@ -228,6 +255,9 @@ impl PaneRuntime {
             cwd,
             palette,
             env,
+            scrollback: Some(options.scrollback),
+            shell_integration: options.shell_integration,
+            minimum_contrast: options.minimum_contrast,
         };
         let wake_session = wake.clone();
         let term = match Session::spawn(opts, term_size(grid, metrics), move || {
@@ -382,6 +412,16 @@ pub struct Shell {
     drag: Option<Drag>,
     hover: Option<(PaneId, PaneId)>,
     shell: Option<String>,
+    /// Settings of terminals opened from now on.
+    session_options: SessionOptions,
+    /// `[terminal] confirm_paste` from the config.
+    confirm_paste: bool,
+    /// Text whose lines a program would run at once, waiting for the user's answer.
+    paste_prompt: Option<(PaneKey, String)>,
+    /// Keys held down that a terminal heard of, so that it also hears of their release.
+    held: HashMap<keyboard::key::Physical, (PaneKey, mahzenterm_term::KeyInput)>,
+    /// The pane that was last told it has the keyboard.
+    told_focus: Option<PaneKey>,
     themes: Themes,
     /// The theme currently drawn (differs from `theme_id` only while the palette previews another one).
     theme: Theme,
@@ -699,6 +739,8 @@ pub enum Message {
     OpenSurfaceTab(Surface),
     OpenSurfaceWindow(Surface),
     /// The user asked to close a window / a window closed.
+    /// A window is on its way to the screen.
+    WindowOpened(window::Id),
     CloseRequested(window::Id),
     /// A window gained or lost the keyboard focus (background work slows down while none has it).
     WindowFocus(window::Id, bool),
@@ -806,6 +848,9 @@ pub enum Message {
     /// Answer to the clipboard-write prompt.
     ClipboardAllow,
     ClipboardDeny,
+    /// The answer to the question about a paste of several lines.
+    PasteAllow,
+    PasteDeny,
     /// A pane's own button: focus that pane, then run the command.
     PaneCommand(PaneKey, &'static str),
     /// Data for a bar widget.
@@ -1059,6 +1104,11 @@ impl Shell {
             drag: None,
             hover: None,
             shell: config.terminal.shell.clone(),
+            session_options: SessionOptions::new(&config.terminal),
+            confirm_paste: config.terminal.confirm_paste,
+            paste_prompt: None,
+            held: HashMap::new(),
+            told_focus: None,
             theme_id: theme.id.clone(),
             theme,
             themes,
@@ -1243,6 +1293,62 @@ impl Shell {
         (tab.id, tab.focus)
     }
 
+    /// The terminal that gets the keys now: `None` while another application is in front.
+    fn keyboard_pane(&self) -> Option<PaneKey> {
+        if self.focused_windows.is_empty() && self.saw_focus_event {
+            return None;
+        }
+        // Windows report focus one after the other, so ask for the one that is still focused.
+        let window = self
+            .last_focused
+            .filter(|w| self.focused_windows.contains(w))
+            .or_else(|| self.focused_windows.iter().next().copied());
+        let Some(window) = window else {
+            return Some(self.focused_key());
+        };
+        if let Some(key) = self.detached.get(&window) {
+            return Some(*key);
+        }
+        if let Some(id) = self.ws_windows.get(&window) {
+            let at = self.workspaces.index_of(*id)?;
+            let tab = self.workspaces.parked(at)?.active_tab();
+            return Some((tab.id, tab.focus));
+        }
+        Some(self.focused_key())
+    }
+
+    /// Report a change of the pane with the keyboard to the programs that asked for it (vim, tmux, Claude Code).
+    fn tell_focus(&mut self) {
+        let now = self.keyboard_pane();
+        if now == self.told_focus {
+            return;
+        }
+        let before = std::mem::replace(&mut self.told_focus, now);
+        for (key, on) in [(before, false), (now, true)] {
+            if let Some(session) = key
+                .and_then(|k| self.runtimes.get(&k))
+                .and_then(PaneRuntime::session)
+            {
+                session.send_focus(on);
+            }
+        }
+    }
+
+    /// A program rang the bell: ask for attention (a bounce in the Dock) when the user is in another application.
+    fn ring_bell(&self, key: PaneKey) -> Task<Message> {
+        let rang = self
+            .runtimes
+            .get(&key)
+            .and_then(PaneRuntime::session)
+            .is_some_and(Session::take_bell);
+        if rang && self.focused_windows.is_empty() && self.saw_focus_event {
+            return self.on_main_window(|id| {
+                window::request_user_attention(id, Some(window::UserAttention::Informational))
+            });
+        }
+        Task::none()
+    }
+
     fn focused_runtime(&self) -> Option<&PaneRuntime> {
         self.runtimes.get(&self.focused_key())
     }
@@ -1308,6 +1414,7 @@ impl Shell {
                         default_shell: self.shell.as_deref(),
                         palette: self.theme.palette.clone(),
                         env: env.clone(),
+                        options: self.session_options,
                     },
                 );
                 self.runtimes.insert(key, rt);
@@ -1650,6 +1757,17 @@ impl Shell {
         let (keymap, issues) = Keymap::build(&self.registry, &config.keys);
         self.keymap = keymap;
         self.shell.clone_from(&config.terminal.shell);
+        self.confirm_paste = config.terminal.confirm_paste;
+        let options = SessionOptions::new(&config.terminal);
+        if options.minimum_contrast != self.session_options.minimum_contrast {
+            for rt in self.runtimes.values_mut() {
+                if let Some(session) = rt.session() {
+                    session.set_minimum_contrast(options.minimum_contrast);
+                }
+                rt.refresh();
+            }
+        }
+        self.session_options = options;
         self.osc52 = config.terminal.osc52;
         self.editor_pref = editor_pref(config);
         self.docker_program = docker_program(config);
@@ -1820,10 +1938,7 @@ impl Shell {
             id::PROMPT_PREV | id::PROMPT_NEXT => {
                 if let Some(session) = self.focused_runtime().and_then(PaneRuntime::session) {
                     if !session.jump_prompt(command == id::PROMPT_PREV) && !session.has_prompts() {
-                        self.problem = Some(
-                            "no prompt marks yet: enable shell integration (docs/shell-integration.md)"
-                                .into(),
-                        );
+                        self.problem = Some(NO_PROMPTS.into());
                     }
                 }
             }
@@ -1948,6 +2063,35 @@ impl Shell {
                     .and_then(Session::selection_text)
                     .map_or_else(Task::none, clipboard::write);
             }
+            id::OUTPUT_COPY => {
+                let output = self
+                    .focused_runtime()
+                    .and_then(PaneRuntime::session)
+                    .map(Session::command_output);
+                match output {
+                    Some(Some(text)) => return clipboard::write(text),
+                    Some(None) => self.no_block("no command output to copy"),
+                    None => {}
+                }
+            }
+            id::OUTPUT_FOLD => {
+                let folded = self
+                    .focused_runtime()
+                    .and_then(PaneRuntime::session)
+                    .map(Session::toggle_fold);
+                if folded == Some(false) {
+                    self.no_block("no output of several lines to fold");
+                }
+            }
+            id::COMMAND_RERUN => {
+                let ran = self
+                    .focused_runtime()
+                    .and_then(PaneRuntime::session)
+                    .map(Session::rerun);
+                if ran == Some(false) {
+                    self.no_block("no command to run again, or one is still running");
+                }
+            }
             id::EDIT_PASTE => return clipboard::read().map(Message::Paste),
             other => {
                 if let Some(n) = other
@@ -2006,6 +2150,7 @@ impl Shell {
         let mut subs = vec![
             event::listen_with(key_event),
             window::resize_events().map(|(id, size)| Message::Resized(id, size)),
+            window::open_events().map(Message::WindowOpened),
             window::close_requests().map(Message::CloseRequested),
             window::close_events().map(Message::WindowClosed),
             Subscription::run_with(WakeSource(self.wake_rx.clone()), wake_stream),
@@ -2045,10 +2190,13 @@ impl Shell {
             let key = self.wake_alias.get(&key).copied().unwrap_or(key);
             let noticed = self.after_output(key);
             self.queued.push(noticed);
+            let bell = self.ring_bell(key);
+            self.queued.push(bell);
         }
         if entered {
             self.leave_workspace_window();
         }
+        self.tell_focus();
         self.refresh_revealed();
         self.motion.observe(
             Instant::now(),
@@ -2410,6 +2558,14 @@ impl Shell {
             Message::ConfigChanged((config, problem)) => self.apply_config(&config, problem),
             Message::SashHover(h) => self.hover = h,
             Message::Feed(Feed::Redraw) => {}
+            Message::WindowOpened(id) => {
+                return window::run(id, |w| {
+                    if let Ok(handle) = w.window_handle() {
+                        mahzenterm_platform::window::skip_colour_conversion(handle.as_raw());
+                    }
+                })
+                .discard();
+            }
             Message::Feed(Feed::Stats(s)) => {
                 self.history.push(s.cpu, s.mem_percent());
                 self.stats = s;
@@ -2447,18 +2603,18 @@ impl Shell {
             }
             Message::View(key, action) => self.on_view_action(key, action),
             Message::Paste(Some(text)) => {
-                if let Some(s) = self.focused_runtime().and_then(PaneRuntime::session) {
-                    s.paste(&text);
-                }
+                self.paste_to(self.focused_key(), Some(text));
             }
             Message::Paste(None) => {}
-            Message::Key(keyboard::Event::KeyPressed {
-                key,
-                modifiers,
-                text,
-                ..
-            }) => return self.on_key(&key, modifiers, text.as_deref()),
-            Message::Key(_) => {}
+            Message::PasteAllow => {
+                if let Some((key, text)) = self.paste_prompt.take() {
+                    if let Some(s) = self.runtimes.get(&key).and_then(PaneRuntime::session) {
+                        s.paste(&text);
+                    }
+                }
+            }
+            Message::PasteDeny => self.paste_prompt = None,
+            Message::Key(ev) => return self.on_key_event(ev),
             Message::KeyIn(id, ev) => {
                 if let Some(key) = self.detached.get(&id).copied() {
                     return self.detached_key(key, &ev);
@@ -2598,7 +2754,17 @@ impl Shell {
             return;
         };
         match action {
-            ViewAction::Scroll(lines) => session.scroll(lines),
+            ViewAction::Scroll(lines) => session.wheel(lines),
+            ViewAction::Wheel { lines, col, row } => {
+                let kind = if lines > 0 {
+                    mahzenterm_term::MouseKind::WheelUp
+                } else {
+                    mahzenterm_term::MouseKind::WheelDown
+                };
+                for _ in 0..lines.unsigned_abs().min(MAX_WHEEL_REPORTS) {
+                    session.send_mouse(kind, col, row);
+                }
+            }
             ViewAction::ScrollTo(offset) => session.scroll_to(offset),
             ViewAction::Copy => {
                 if let Some(text) = session.selection_text() {
@@ -2618,6 +2784,7 @@ impl Shell {
                 }
                 session.send_mouse(kind, col, row);
             }
+            ViewAction::Press { row, .. } if session.unfold_at(row) => session.select_clear(),
             ViewAction::Press { col, row, clicks } => match clicks {
                 2 => session.select_word(col, row),
                 3 => session.select_line(row),
@@ -2627,8 +2794,89 @@ impl Shell {
                 }
             },
             ViewAction::Drag { col, row } => session.select_update(col, row),
+            ViewAction::DragScroll { lines, col, row } => {
+                session.scroll(lines);
+                session.select_update(col, row);
+            }
             ViewAction::Release | ViewAction::OpenLink(_) | ViewAction::OpenToken { .. } => {}
         }
+    }
+
+    fn on_key_event(&mut self, event: keyboard::Event) -> Task<Message> {
+        match event {
+            keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                text,
+                physical_key,
+                repeat,
+                ..
+            } => self.on_key(&key, modifiers, text.as_deref(), physical_key, repeat),
+            keyboard::Event::KeyReleased { physical_key, .. } => {
+                self.release_key(physical_key);
+                Task::none()
+            }
+            keyboard::Event::ModifiersChanged(_) => Task::none(),
+        }
+    }
+
+    /// Send a key to a terminal and remember that it is down. Returns whether the pane has a terminal.
+    fn send_key(
+        &mut self,
+        pane: PaneKey,
+        input: mahzenterm_term::KeyInput,
+        physical: keyboard::key::Physical,
+        repeat: bool,
+    ) -> bool {
+        use mahzenterm_term::KeyAction;
+        let Some(session) = self.runtimes.get(&pane).and_then(PaneRuntime::session) else {
+            return false;
+        };
+        session.select_clear();
+        let action = if repeat {
+            KeyAction::Repeat
+        } else {
+            KeyAction::Press
+        };
+        session.send_input(&input, action);
+        self.held.insert(physical, (pane, input));
+        true
+    }
+
+    /// Only a terminal that heard of the press hears of the release: a key that ran a shortcut is not its business.
+    fn release_key(&mut self, physical: keyboard::key::Physical) {
+        if let Some((pane, input)) = self.held.remove(&physical) {
+            if let Some(session) = self.runtimes.get(&pane).and_then(PaneRuntime::session) {
+                session.send_input(&input, mahzenterm_term::KeyAction::Release);
+            }
+        }
+    }
+
+    /// Enter and Escape answer the question about a paste; other keys wait for the answer.
+    fn paste_prompt_key(&mut self, pane: PaneKey, key: &keyboard::Key) -> Option<Task<Message>> {
+        self.paste_prompt.as_ref().filter(|(k, _)| *k == pane)?;
+        match key {
+            keyboard::Key::Named(keyboard::key::Named::Enter) => {
+                Some(self.update_inner(Message::PasteAllow))
+            }
+            keyboard::Key::Named(keyboard::key::Named::Escape) => {
+                Some(self.update_inner(Message::PasteDeny))
+            }
+            _ => Some(Task::none()),
+        }
+    }
+
+    /// Say why a command that works on command blocks did nothing.
+    fn no_block(&mut self, why: &str) {
+        let marked = self
+            .focused_runtime()
+            .and_then(PaneRuntime::session)
+            .is_some_and(Session::has_prompts);
+        self.problem = Some(if marked {
+            why.to_owned()
+        } else {
+            NO_PROMPTS.to_owned()
+        });
     }
 
     fn on_key(
@@ -2636,7 +2884,12 @@ impl Shell {
         key: &keyboard::Key,
         modifiers: keyboard::Modifiers,
         text: Option<&str>,
+        physical: keyboard::key::Physical,
+        repeat: bool,
     ) -> Task<Message> {
+        if let Some(task) = self.paste_prompt_key(self.focused_key(), key) {
+            return task;
+        }
         if self.keys_panel.is_some() {
             return self.keys_key(key, modifiers, text);
         }
@@ -2706,15 +2959,19 @@ impl Shell {
                 Resolution::NoMatch => {}
             }
         }
-        if let Some((k, m)) = to_term_key(key, text, modifiers) {
-            if let Some(session) = self.focused_runtime().and_then(PaneRuntime::session) {
-                session.select_clear();
-                session.send_key(k, m);
+        if let Some(input) = key_input(key, text, modifiers) {
+            if self.send_key(self.focused_key(), input, physical, repeat) {
                 let echo = self.note_key();
                 if let Some(l) = self.latency.as_mut() {
                     l.key_sent(std::time::Instant::now());
                 }
                 return echo;
+            }
+        } else if let Some(text) = crate::input::composed_text(text, modifiers) {
+            if let Some(session) = self.focused_runtime().and_then(PaneRuntime::session) {
+                session.select_clear();
+                session.send_text(text);
+                return self.note_key();
             }
         }
         Task::none()
@@ -2917,6 +3174,19 @@ impl Shell {
                 );
             }
         }
+        if let Some((key, text)) = &self.paste_prompt {
+            if let Some(p) = panes.iter().find(|p| (tab.id, p.id) == *key) {
+                let w = 460.0_f32.min((p.outer.width - 16.0).max(200.0));
+                let x = p.outer.x + (p.outer.width - w) / 2.0;
+                let y = p.outer.y + p.outer.height - 64.0;
+                layers.push(
+                    pin(paste_question(text, w, t))
+                        .x(x)
+                        .y(y.max(p.outer.y))
+                        .into(),
+                );
+            }
+        }
         let content = container(stack(layers).width(Length::Fill).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill);
@@ -3077,6 +3347,7 @@ impl Shell {
                 let view = TerminalView::new(snapshot, &rt.cache, self.metrics, move |a| {
                     Message::View(key, a)
                 })
+                .whole_frames(mahzenterm_platform::window::repaints_whole_frames())
                 .focused(focused)
                 .selection(self.theme.selection)
                 .highlights(
@@ -3185,7 +3456,41 @@ fn drag_event(event: Event, _status: event::Status, _window: window::Id) -> Opti
 
 /// Banner asking whether a program may write to the clipboard.
 fn clipboard_prompt<'a>(request: &str, width: f32, t: Tokens) -> Element<'a, Message> {
-    let preview: String = request
+    let title = format!(
+        "A program wants to copy {} characters",
+        request.chars().count()
+    );
+    let (deny, allow) = (Message::ClipboardDeny, Message::ClipboardAllow);
+    question(title, request, ("Deny", deny), ("Allow", allow), width, t)
+}
+
+/// Banner asking whether to paste text whose lines the program would run at once.
+fn paste_question<'a>(pasted: &str, width: f32, t: Tokens) -> Element<'a, Message> {
+    let title = format!(
+        "Paste {} lines? They run as soon as they are pasted",
+        pasted.lines().count()
+    );
+    let (deny, allow) = (Message::PasteDeny, Message::PasteAllow);
+    question(
+        title,
+        pasted,
+        ("Cancel (Esc)", deny),
+        ("Paste (Enter)", allow),
+        width,
+        t,
+    )
+}
+
+/// A banner with a title, the start of the text it is about, and two answers.
+fn question<'a>(
+    title: String,
+    about: &str,
+    no: (&'static str, Message),
+    yes: (&'static str, Message),
+    width: f32,
+    t: Tokens,
+) -> Element<'a, Message> {
+    let preview: String = about
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(36)
@@ -3206,12 +3511,7 @@ fn clipboard_prompt<'a>(request: &str, width: f32, t: Tokens) -> Element<'a, Mes
     container(
         row![
             column![
-                text(format!(
-                    "A program wants to copy {} characters",
-                    request.chars().count()
-                ))
-                .size(12)
-                .color(t.text),
+                text(title).size(12).color(t.text),
                 text(format!("\"{preview}\""))
                     .size(11)
                     .color(t.text_dim)
@@ -3219,8 +3519,8 @@ fn clipboard_prompt<'a>(request: &str, width: f32, t: Tokens) -> Element<'a, Mes
             ]
             .spacing(2)
             .width(Length::Fill),
-            btn("Deny", Message::ClipboardDeny, false),
-            btn("Allow", Message::ClipboardAllow, true),
+            btn(no.0, no.1, false),
+            btn(yes.0, yes.1, true),
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center),
@@ -3655,6 +3955,29 @@ pub(super) mod tests {
         s.osc52 = Osc52Policy::Allow;
         let _ = s.clipboard_request(key, "x".into());
         assert!(s.clip_prompt.is_none());
+    }
+
+    #[test]
+    fn pasting_lines_that_would_run_asks_first() {
+        let mut s = shell();
+        let key = s.focused_key();
+        let asks = |s: &Shell| {
+            let session = s.runtimes[&key].session().expect("shell runs");
+            session.paste_runs_commands("a\nb")
+        };
+        // Shells turn bracketed paste on when their prompt is up; the answer has to follow whatever holds now.
+        let expected = asks(&s);
+        let _ = s.update(Message::Paste(Some("a\nb".into())));
+        if expected == asks(&s) {
+            assert_eq!(s.paste_prompt.is_some(), expected);
+        }
+        s.paste_prompt = Some((key, "a\nb".into()));
+        let escape = keyboard::Key::Named(keyboard::key::Named::Escape);
+        assert!(s.paste_prompt_key(key, &escape).is_some());
+        assert!(s.paste_prompt.is_none());
+        s.confirm_paste = false;
+        let _ = s.update(Message::Paste(Some("a\nb".into())));
+        assert!(s.paste_prompt.is_none());
     }
 
     #[test]

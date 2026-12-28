@@ -68,6 +68,9 @@ pub mod id {
     pub const BROWSER_TEXT: &str = "browser.text";
     pub const PROMPT_PREV: &str = "terminal.prompt_prev";
     pub const PROMPT_NEXT: &str = "terminal.prompt_next";
+    pub const OUTPUT_COPY: &str = "terminal.copy_output";
+    pub const OUTPUT_FOLD: &str = "terminal.fold_output";
+    pub const COMMAND_RERUN: &str = "terminal.rerun";
     pub const SEARCH_OPEN: &str = "search.open";
     pub const SEARCH_NEXT: &str = "search.next";
     pub const SEARCH_PREV: &str = "search.prev";
@@ -215,6 +218,10 @@ pub fn builtin_registry_for(themes: &Themes, mac: bool) -> Registry {
         CommandSpec::new(WIDGETS_PICK, "Widgets: Choose a Widget...", "Widgets").key("Ctrl+Alt+W"),
         CommandSpec::new(PROMPT_PREV, "Jump to Previous Prompt", "Terminal").key("Ctrl+Shift+Up"),
         CommandSpec::new(PROMPT_NEXT, "Jump to Next Prompt", "Terminal").key("Ctrl+Shift+Down"),
+        CommandSpec::new(OUTPUT_COPY, "Copy Command Output", "Terminal").key("Ctrl+Shift+Y"),
+        CommandSpec::new(OUTPUT_FOLD, "Fold or Unfold Command Output", "Terminal")
+            .key("Ctrl+Shift+Z"),
+        CommandSpec::new(COMMAND_RERUN, "Run Command Again", "Terminal").key("Ctrl+Shift+R"),
         CommandSpec::new(SEARCH_OPEN, "Find in Scrollback", "Edit").key("Ctrl+Shift+F"),
         CommandSpec::new(SEARCH_NEXT, "Find Next", "Edit").key("F3"),
         CommandSpec::new(SEARCH_PREV, "Find Previous", "Edit").key("Shift+F3"),
@@ -425,6 +432,7 @@ mod tests {
         assert_eq!(
             r.len(),
             36 + 2
+                + 3 // command blocks
                 + 1
                 + 7
                 + 7
